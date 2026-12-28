@@ -127,11 +127,19 @@ class WebMetaAndHistoryTests(unittest.TestCase):
             os.environ.pop("GLM_TOOLS_ALLOW_HIGH_EFFORT", None)
             self.assertEqual(resolve_request_web_meta("glm-5.4", "high", True), ("glm-5.4", "main_chat", "low"))
             self.assertEqual(resolve_request_web_meta("glm-5.4", None, True), ("glm-5.4", "main_chat", "low"))
+            self.assertEqual(resolve_request_web_meta("glm-5.3", "high", True), ("glm-5.3", "main_chat", "low"))
             self.assertEqual(resolve_request_web_meta("glm-5.4", "high", False), ("glm-5.4", "thinking", "high"))
-            meta = resolve_request_web_meta("glm-5.4-think", None, True)
-            self.assertIsNotNone(meta)
-            assert meta is not None
-            self.assertEqual(meta[1], "deep_thinking")
+            # 显式 -think 变体绕过带工具强制 low 的限制，进入 deep_thinking 高思考深度
+            self.assertEqual(resolve_request_web_meta("glm-5.4-think", "high", True), ("glm-5.4", "deep_thinking", "high"))
+            self.assertEqual(resolve_request_web_meta("glm-5.3-think", "high", True), ("glm-5.3", "deep_thinking", "high"))
+            self.assertEqual(resolve_request_web_meta("glm-5.3-think", None, True), ("glm-5.3", "deep_thinking", "max"))
+            self.assertEqual(resolve_request_web_meta("glm-5.4-think", "max", True), ("glm-5.4", "deep_thinking", "max"))
+
+    def test_think_variants_exposed_in_web_models(self):
+        from glmstudio.pool import WEB_MODELS
+
+        for model in ("glm-5.4-think", "glm-5.3-think", "glm-5.3-flash-think"):
+            self.assertIn(model, WEB_MODELS)
 
     def test_prior_open_url_spin_narration_removed_from_transcript(self):
         msgs = [
