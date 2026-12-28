@@ -161,6 +161,7 @@ def create_app() -> FastAPI:
         return {
             "status": "ok",
             "version": __version__,
+            "build": os.environ.get("GLM_BUILD_REVISION", "unknown")[:12],
             "accounts": len(accounts),
             "active_accounts": sum(1 for rt in accounts if rt.row["status"] == "active"),
             "open_mode": db.count_active_keys() == 0,

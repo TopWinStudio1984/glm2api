@@ -23,6 +23,7 @@ from io import BufferedReader, BytesIO
 from logging import Logger
 from typing import Callable
 
+from .. import __version__
 from ..config import AppConfig
 from ..logging_utils import debug_dump
 from ..utils.tool_protocol import NATIVE_IMAGE_TOOL_NAMES, serialize_tool_call_block
@@ -156,6 +157,11 @@ class GLMWebClient:
     def __init__(self, config: AppConfig, logger: Logger) -> None:
         self.config = config
         self.logger = logger
+        self.logger.info(
+            "GLM 网页客户端版本=%s build=%s",
+            __version__,
+            os.environ.get("GLM_BUILD_REVISION", "unknown")[:12],
+        )
         self.auth = GLMAccessTokenManager(config=config, logger=logger)
         self.request_queue = ConcurrentRequestQueue(
             logger=logger,
@@ -194,10 +200,10 @@ class GLMWebClient:
     def chat_completion(self, payload: dict[str, object]) -> tuple[dict[str, object], str | None]:
         # Same-account retry for transient native-tool loops / empty turns before
         # escalating to cross-account failover in public_api.call_with_failover.
-        # Native-tool spin is retried at most once with an explicit corrective
-        # instruction (repeating the identical prompt 3x deterministically loops).
-        max_attempts = max(1, int(os.environ.get("GLM_CHAT_SAME_ACCOUNT_RETRIES", "2")))
-        spin_retries_left = max(0, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "1")))
+        # Native-tool spin is retried with an explicit corrective instruction and
+        # bounded budget (repeating the identical prompt deterministically loops).
+        spin_retries_left = max(0, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "2")))
+        max_attempts = max(1, int(os.environ.get("GLM_CHAT_SAME_ACCOUNT_RETRIES", str(spin_retries_left + 1))))
         last_exc: UpstreamAPIError | None = None
         attempt_payload = payload
         for attempt in range(max_attempts):
@@ -222,7 +228,6 @@ class GLMWebClient:
         assert last_exc is not None
         raise last_exc
 
-    @staticmethod
     @staticmethod
     def _example_tool_call(tools: list[dict[str, object]] | None) -> str:
         for tool in tools or []:
@@ -265,8 +270,14 @@ class GLMWebClient:
             if NATIVE_IMAGE_TOOL_NAMES.intersection(exc.payload.get("native_tool_names", [])):
                 cloned["_glm_image_fallback"] = True
                 hint += (
-                    " No image pixels are attached to this retry. Use the text and available client tools. "
-                    "Do not claim to have seen the image. Ask for missing details if necessary."
+                    " No image pixels are attached to this retry. Do not call image generation or URL-opening tools. "
+                    "Use the text and available client tools, do not claim to have seen the image, "
+                    "and ask for missing details if necessary."
+                )
+            elif "open_url" in exc.payload.get("native_tool_names", []):
+                hint += (
+                    " Never use platform URL/browser tools to open a local filesystem path. "
+                    "If an image is attached in the message above, inspect its pixels directly and answer or call a client tool."
                 )
         else:
             hint = (
@@ -359,8 +370,8 @@ class GLMWebClient:
         reasoning-only failures raise UpstreamAPIError BEFORE headers are sent to the
         caller, so public_api.call_with_failover can switch to another account.
         """
-        max_pre_read_rounds = max(1, int(os.environ.get("GLM_STREAM_PREREAD_MAX_ROUNDS", "2")))
-        spin_retries_left = max(0, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "1")))
+        spin_retries_left = max(0, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "2")))
+        max_pre_read_rounds = max(1, int(os.environ.get("GLM_STREAM_PREREAD_MAX_ROUNDS", str(spin_retries_left + 1))))
         last_exc: UpstreamAPIError | None = None
         attempt_payload = payload
         for round_idx in range(max_pre_read_rounds):

@@ -1,6 +1,9 @@
 services:
   glm-studio:
-    build: .
+    build:
+      context: .
+      args:
+        GLM_BUILD_REVISION: "${GLM_BUILD_REVISION:-unknown}"
     container_name: glm-studio
     restart: unless-stopped
     ports:

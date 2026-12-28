@@ -5,6 +5,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+ARG GLM_BUILD_REVISION=unknown
+ENV GLM_BUILD_REVISION=${GLM_BUILD_REVISION}
 COPY server.py .
 COPY glmstudio ./glmstudio
 COPY static ./static

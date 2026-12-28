@@ -341,6 +341,29 @@ class ImageRoutingReplayTests(WebClientTestCase):
         self.assertIn('invoke name="exec_command"', retry["text"])
         self.assertIn("Platform URL-opening", retry["text"])
 
+    def test_open_url_then_generate_image_recovers_within_budget(self):
+        responses = []
+        for name in ("open_url", "generate_image", None):
+            events = [_native_tool_event(name, "n-" + str(len(responses)))] if name else []
+            events.append(_text_event("图片读取完成", status="finish"))
+            body = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode()
+            response = io.BytesIO(body)
+            response.headers = {}
+            responses.append(response)
+        def upload(url, is_image, **kwargs):
+            file_id = url.split(",")[-1]
+            return {"is_image": is_image, "file_id": file_id, "file_url": f"https://example.invalid/{file_id}"}
+
+        with patch.object(self.client, "_upload_file_reference", side_effect=upload), \
+                patch("urllib.request.urlopen", side_effect=responses) as send, \
+                patch.dict(os.environ, {"GLM_NATIVE_SPIN_RETRIES": "2"}):
+            chunks = b"".join(self.client.stream_chat_completion(self.payload)).decode()
+        self.assertEqual(send.call_count, 3)
+        self.assertIn("图片读取完成", chunks)
+        retry_bodies = [json.loads(call.args[0].data) for call in send.call_args_list[1:]]
+        self.assertIn("image", [b["type"] for b in retry_bodies[0]["messages"][0]["content"]])
+        self.assertNotIn("image", [b["type"] for b in retry_bodies[1]["messages"][0]["content"]])
+
     def test_view_image_result_forwarded_once_without_base64_text(self):
         self.payload = responses_to_openai({
             "model": "glm-5.4",
