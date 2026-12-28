@@ -30,6 +30,7 @@ from ..utils.tool_protocol import (
 
 ASSISTANT_ID_PATTERN = re.compile(r"^[a-z0-9]{24,}$")
 URL_PATTERN = re.compile(r"https?://[^\s<>()\"']+")
+CODEX_IMAGE_TAG_PATTERN = re.compile(r"</?image\b[^>]*>", re.IGNORECASE)
 POWERSHELL_CMDLET_PATTERN = re.compile(r"^[A-Z][A-Za-z]+-[A-Z][A-Za-z]+$")
 POWERSHELL_ALIASES = {"cat", "cd", "copy", "del", "dir", "echo", "erase", "ls", "md", "move", "pwd", "rd", "ren", "rm", "sc", "type"}
 
@@ -37,7 +38,7 @@ POWERSHELL_ALIASES = {"cat", "cd", "copy", "del", "dir", "echo", "erase", "ls", 
 
 def extract_text_content(content: object) -> str:
     if isinstance(content, str):
-        return content
+        return CODEX_IMAGE_TAG_PATTERN.sub("", content)
     if isinstance(content, dict):
         return json.dumps(content, ensure_ascii=False, separators=(",", ":"))
     if not isinstance(content, list):
@@ -49,7 +50,7 @@ def extract_text_content(content: object) -> str:
             continue
         item_type = item.get("type")
         if item_type == "text":
-            text_parts.append(str(item.get("text", "")))
+            text_parts.append(CODEX_IMAGE_TAG_PATTERN.sub("", str(item.get("text", ""))))
         elif item_type == "image_url":
             # Never inline data:image/...;base64,... into prompt text (bloats tokens & logs).
             text_parts.append("[图片]")
@@ -651,6 +652,7 @@ class GLMEventAccumulator:
     _server_side_tool_call_ids: set[str] = field(default_factory=set)
     _server_side_tool_calls_emitted: int = 0
     _unallowed_native_tool_keys: set[str] = field(default_factory=set)
+    _unallowed_native_tool_desc: dict[str, str] = field(default_factory=dict)
     _pending_prose_prefix: str = ""
 
     def __post_init__(self) -> None:
@@ -659,6 +661,13 @@ class GLMEventAccumulator:
     @property
     def unallowed_native_tool_count(self) -> int:
         return len(self._unallowed_native_tool_keys)
+
+    @property
+    def unallowed_native_tool_summary(self) -> str:
+        from collections import Counter
+
+        names = Counter(desc.split("(", 1)[0] for desc in self._unallowed_native_tool_desc.values())
+        return ", ".join(f"{name}x{count}" if count > 1 else name for name, count in names.items()) or "unknown"
 
     def has_native_tool_spin(self, threshold: int = 2) -> bool:
         """True when the upstream web assistant is executing its own built-in tools
@@ -729,6 +738,8 @@ class GLMEventAccumulator:
                             if tool_name and tool_name != "finish":
                                 key = tool_id or f"{logic_id if isinstance(part, dict) else ''}:{content_idx}:{tool_name}"
                                 self._unallowed_native_tool_keys.add(key)
+                                arg_text = arguments if isinstance(arguments, str) else safe_json_dumps(arguments)
+                                self._unallowed_native_tool_desc[key] = f"{tool_name}({arg_text[:120]})"
 
         text_delta, reasoning_delta = self._compute_deltas()
         self.last_full_text = self._cached_full_text

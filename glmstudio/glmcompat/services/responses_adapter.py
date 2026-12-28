@@ -171,8 +171,10 @@ def responses_to_openai(payload: dict[str, object]) -> dict[str, object]:
                 if tool.get("strict") is not None:
                     function_tool["function"]["strict"] = tool["strict"]  # type: ignore[index]
                 openai_tools.append(function_tool)
-            elif str(tool.get("type", "")).startswith("web_search"):
-                result["web_search"] = True
+            # Do NOT turn on upstream web_search merely because Codex declares the
+            # web_search tool in `tools` — that executes chatglm's native plugins
+            # (open_url / image edit / web search) instead of the client's tools.
+            # Networking is only enabled via explicit web_search=True or -search model.
         if openai_tools:
             result["tools"] = openai_tools
     if payload.get("tool_choice") is not None:

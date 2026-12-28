@@ -5,10 +5,17 @@ import os
 import unittest
 from unittest.mock import patch
 
-from glmstudio.glmcompat.services.glm_client import GLMWebClient, UpstreamAPIError, _KEEPALIVE
+from glmstudio.glmcompat.services.glm_client import (
+    GLMWebClient,
+    NativeToolSpinError,
+    UpstreamAPIError,
+    _KEEPALIVE,
+)
+from glmstudio.glmcompat.services.responses_adapter import responses_to_openai
 from glmstudio.glmcompat.services.translator import (
     GLMEventAccumulator,
     convert_messages,
+    extract_text_content,
     resolve_request_web_meta,
 )
 
@@ -181,34 +188,31 @@ class SpinAndStreamRetryTests(unittest.TestCase):
         client._open_chat_stream = lambda *a, **k: (_Resp(), "aid")  # type: ignore[attr-defined]
         client._iter_sse_events = lambda resp: iter(events)  # type: ignore[attr-defined]
         with patch.dict(os.environ, {"GLM_NATIVE_TOOL_SPIN_THRESHOLD": "2"}):
-            with self.assertRaises(UpstreamAPIError) as ctx:
+            with self.assertRaises(NativeToolSpinError) as ctx:
                 client.chat_completion({"model": "glm-5.4", "messages": [], "tools": TOOLS, "stream": False})
             self.assertEqual(ctx.exception.status_code, 502)
+            self.assertIn("open_url", str(ctx.exception))
 
-    def test_stream_preread_retries_reasoning_only_then_succeeds(self):
+    def test_default_spin_threshold_aborts_on_first_native_call(self):
+        acc = GLMEventAccumulator(model="glm-5.4", allowed_tool_names={"exec_command"})
+        acc.consume_event(_native_tool_event("open_url", "u1"))
         client = self._client()
-        client._resolve_tools = lambda payload: (TOOLS, {"exec_command"})  # type: ignore[attr-defined]
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GLM_NATIVE_TOOL_SPIN_THRESHOLD", None)
+            with self.assertRaises(NativeToolSpinError) as ctx:
+                client._check_native_tool_spin(acc)
+            self.assertIn("open_url", str(ctx.exception))
+            self.assertIn("open_url", acc.unallowed_native_tool_summary)
 
-        class _Q:
-            def acquire(self, _name):
-                class _L:
-                    ticket = 1
-
-                    def release(self):
-                        pass
-
-                return _L()
-
-        client.request_queue = _Q()  # type: ignore[attr-defined]
-        client._get_preferred_account_index = lambda ticket: None  # type: ignore[attr-defined]
-
-        calls = {"n": 0}
+    def test_stream_spin_retry_appends_correction_not_identical_prompt(self):
+        client = self._client()
+        calls: list[list[dict]] = []
 
         def fake_once(payload):
-            calls["n"] += 1
-            if calls["n"] < 3:
+            calls.append(list(payload.get("messages", [])))
+            if len(calls) == 1:
                 def bad():
-                    raise UpstreamAPIError(502, "上游模型仅输出思考内容")
+                    raise NativeToolSpinError(502, "上游模型调用内置工具(open_url)")
                     yield  # pragma: no cover
                 return bad()
 
@@ -219,10 +223,112 @@ class SpinAndStreamRetryTests(unittest.TestCase):
             return good()
 
         client._stream_chat_once = fake_once  # type: ignore[attr-defined]
-        with patch.dict(os.environ, {"GLM_STREAM_PREREAD_MAX_ROUNDS": "3"}):
-            chunks = list(client.stream_chat_completion({"model": "glm-5.4", "tools": TOOLS}))
-        self.assertEqual(calls["n"], 3)
-        self.assertEqual(chunks[0], b'data: {"choices":[{"delta":{"content":"OK"}}]}\n\n')
+        with patch.dict(os.environ, {"GLM_NATIVE_SPIN_RETRIES": "1"}):
+            chunks = list(client.stream_chat_completion({"model": "glm-5.4", "messages": [{"role": "user", "content": "hi"}], "tools": TOOLS}))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls[0]), 1)
+        self.assertEqual(len(calls[1]), 2)
+        self.assertIn("Proxy correction", calls[1][-1]["content"])
+        self.assertTrue(chunks)
+
+    def test_stream_spin_exhausts_fast_without_endless_identical_retries(self):
+        client = self._client()
+        calls = {"n": 0}
+
+        def fake_once(_payload):
+            calls["n"] += 1
+            def bad():
+                raise NativeToolSpinError(502, "上游模型调用内置工具(open_url)")
+                yield  # pragma: no cover
+            return bad()
+
+        client._stream_chat_once = fake_once  # type: ignore[attr-defined]
+        with patch.dict(os.environ, {"GLM_NATIVE_SPIN_RETRIES": "1", "GLM_STREAM_PREREAD_MAX_ROUNDS": "5"}):
+            with self.assertRaises(NativeToolSpinError):
+                list(client.stream_chat_completion({"model": "glm-5.4", "messages": [], "tools": TOOLS}))
+        self.assertEqual(calls["n"], 2)
+
+
+
+
+
+class WebSearchDeclarationAndImageTagTests(unittest.TestCase):
+    def test_codex_web_search_declaration_does_not_enable_upstream_plugins(self):
+        out = responses_to_openai({
+            "model": "glm-5.4",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "看一下目录"}]}],
+            "tools": [
+                {"type": "web_search"},
+                {"type": "function", "name": "exec_command", "parameters": {"type": "object", "properties": {}}},
+            ],
+        })
+        self.assertNotIn("web_search", out)
+        self.assertEqual([t["function"]["name"] for t in out.get("tools", [])], ["exec_command"])  # type: ignore[index]
+
+    def test_codex_image_tag_stripped_from_text(self):
+        content = [
+            {"type": "text", "text": '<image name=[Image #1] path="/tmp/shot.png"> 这张图里是什么？ </image>'},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]
+        text = extract_text_content(content)
+        self.assertNotIn("<image", text)
+        self.assertNotIn("path=", text)
+        self.assertIn("这张图里是什么？", text)
+
+    def test_call_with_failover_does_not_fan_out_spin_across_accounts(self):
+        import sys
+        import types
+        from unittest.mock import MagicMock
+
+        added_fa = "fastapi" not in sys.modules
+        if added_fa:
+            fa = types.ModuleType("fastapi")
+            fr = types.ModuleType("fastapi.responses")
+            fa.APIRouter = lambda *a, **k: MagicMock()
+            fa.Body = lambda *a, **k: None
+            fa.Request = MagicMock
+            fr.JSONResponse = MagicMock
+            fr.StreamingResponse = MagicMock
+            sys.modules["fastapi"] = fa
+            sys.modules["fastapi.responses"] = fr
+        try:
+            from glmstudio import public_api
+        finally:
+            pass
+
+        class _Pool:
+            def __init__(self):
+                self.calls = 0
+
+            def route_channel(self, _model):
+                return "web"
+
+            def candidates(self, *_a, **_k):
+                return [type("RT", (), {"is_official": False, "id": self.calls + 1})()]
+
+            def is_client_error(self, _exc):
+                return False
+
+            def mark_failure(self, *_a, **_k):
+                pass
+
+        pool = _Pool()
+        orig = public_api._invoke_chat
+
+        def fake_invoke(rt, payload, stream):
+            pool.calls += 1
+            raise NativeToolSpinError(502, "native tool spin")
+
+        public_api._invoke_chat = fake_invoke
+        try:
+            with self.assertRaises(NativeToolSpinError):
+                public_api.call_with_failover(pool, {"model": "glm-5.4"}, True)  # type: ignore[arg-type]
+        finally:
+            public_api._invoke_chat = orig
+            if added_fa:
+                sys.modules.pop("fastapi", None)
+                sys.modules.pop("fastapi.responses", None)
+        self.assertEqual(pool.calls, 1)
 
 
 if __name__ == "__main__":

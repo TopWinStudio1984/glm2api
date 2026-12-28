@@ -19,7 +19,7 @@ from .glmcompat.services.anthropic_adapter import (
     anthropic_to_openai,
     openai_to_anthropic_response,
 )
-from .glmcompat.services.glm_client import UpstreamAPIError
+from .glmcompat.services.glm_client import NativeToolSpinError, UpstreamAPIError
 from .glmcompat.services.responses_adapter import (
     ResponsesStreamAccumulator,
     openai_to_responses,
@@ -142,6 +142,11 @@ def call_with_failover(pool: AccountPool, payload: dict[str, Any], stream: bool,
             result, kind = _invoke_chat(rt, payload, stream)
             return rt, result, kind
         except UpstreamAPIError as exc:
+            # 原生内置工具空转是模型/提示词层面的行为，且客户端内部已做过纠偏重试；
+            # 跨账号逐个重试 4 轮只会拖垮网关超时（nginx ~90s）并误伤健康账号。
+            if isinstance(exc, NativeToolSpinError):
+                logger.warning("原生内置工具空转纠偏重试仍失败，直接返回错误避免超时放大: %s", str(exc)[:200])
+                raise
             # 客户端参数错误（如 max_tokens 非法）：任何账号都会同样报错，
             # 不计账号失败、不切换，直接透传给调用方
             if pool.is_client_error(exc):

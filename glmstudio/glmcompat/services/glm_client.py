@@ -48,7 +48,9 @@ FILE_UPLOAD_CACHE_MAX = 256
 _KEEPALIVE = object()
 KEEPALIVE_INTERVAL = 30  # seconds
 # Abort upstream turns that only run the web assistant's own built-in tools.
-NATIVE_TOOL_SPIN_THRESHOLD = int(os.environ.get("GLM_NATIVE_TOOL_SPIN_THRESHOLD", "2"))
+# Threshold 1 aborts on the FIRST native tool call (e.g. open_url), instead of
+# waiting ~40s for a second one before even starting a retry.
+NATIVE_TOOL_SPIN_THRESHOLD = int(os.environ.get("GLM_NATIVE_TOOL_SPIN_THRESHOLD", "1"))
 STREAM_REASONING_HOLD_MAX_CHARS = int(os.environ.get("GLM_STREAM_REASONING_HOLD_CHARS", "16000"))
 
 
@@ -68,6 +70,10 @@ class UpstreamAPIError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.payload = payload or {}
+
+
+class NativeToolSpinError(UpstreamAPIError):
+    """Upstream executed its own built-in tools instead of client tool calls."""
 
 
 class QueueTimeoutError(RuntimeError):
@@ -171,15 +177,22 @@ class GLMWebClient:
     def chat_completion(self, payload: dict[str, object]) -> tuple[dict[str, object], str | None]:
         # Same-account retry for transient native-tool loops / empty turns before
         # escalating to cross-account failover in public_api.call_with_failover.
-        max_attempts = max(1, int(os.environ.get("GLM_CHAT_SAME_ACCOUNT_RETRIES", "3")))
+        # Native-tool spin is retried at most once with an explicit corrective
+        # instruction (repeating the identical prompt 3x deterministically loops).
+        max_attempts = max(1, int(os.environ.get("GLM_CHAT_SAME_ACCOUNT_RETRIES", "2")))
         last_exc: UpstreamAPIError | None = None
+        attempt_payload = payload
         for attempt in range(max_attempts):
             try:
-                return self._chat_completion_once(payload)
+                return self._chat_completion_once(attempt_payload)
             except UpstreamAPIError as exc:
                 if exc.status_code != 502:
                     raise
                 last_exc = exc
+                is_spin = isinstance(exc, NativeToolSpinError)
+                if is_spin and attempt + 1 >= max(1, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "1"))) + 1:
+                    break
+                attempt_payload = self._payload_with_retry_hint(attempt_payload, is_spin, str(exc))
                 self.logger.warning(
                     "非流式上游未产出有效内容，准备重试 attempt=%s/%s error=%s",
                     attempt + 1,
@@ -188,6 +201,30 @@ class GLMWebClient:
                 )
         assert last_exc is not None
         raise last_exc
+
+    @staticmethod
+    def _payload_with_retry_hint(payload: dict[str, object], is_spin: bool, reason: str) -> dict[str, object]:
+        """Return a copy of payload with a corrective final user message so the
+        next attempt is NOT identical to the one that just looped on native tools."""
+        cloned = dict(payload)
+        messages = [dict(m) for m in list(payload.get("messages", [])) if isinstance(m, dict)]  # type: ignore[union-attr]
+        if is_spin:
+            hint = (
+                "[Proxy correction] Your previous attempt was aborted because it invoked internal built-in web/browser/image "
+                "tools (such as open_url or image edit) instead of the declared client tools. Those internal tools are DISABLED here. "
+                "Do NOT mention or attempt open_url / browser / web_search / image-edit tools. "
+                "Immediately output ONE DSML tool call for a declared client tool (e.g. exec_command) in plain assistant text: "
+                '<|DSML|tool_calls>\n  <|DSML|invoke name="exec_command">\n    <|DSML|parameter name="cmd"><![CDATA[ls -la]]></|DSML|parameter>\n  </|DSML|invoke>\n</|DSML|tool_calls>\n'
+                "Use the real command you need instead of the example."
+            )
+        else:
+            hint = (
+                "[Proxy correction] Your previous attempt produced no visible answer or tool call. "
+                "Respond immediately in the visible reply with a concrete DSML tool call (preferred) or a concise answer."
+            )
+        messages.append({"role": "user", "content": hint})
+        cloned["messages"] = messages
+        return cloned
 
     def _chat_completion_once(self, payload: dict[str, object]) -> tuple[dict[str, object], str | None]:
         _, allowed_tool_names = self._resolve_tools(payload)
@@ -271,10 +308,12 @@ class GLMWebClient:
         reasoning-only failures raise UpstreamAPIError BEFORE headers are sent to the
         caller, so public_api.call_with_failover can switch to another account.
         """
-        max_pre_read_rounds = max(1, int(os.environ.get("GLM_STREAM_PREREAD_MAX_ROUNDS", "3")))
+        max_pre_read_rounds = max(1, int(os.environ.get("GLM_STREAM_PREREAD_MAX_ROUNDS", "2")))
+        spin_retries_left = max(0, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "1")))
         last_exc: UpstreamAPIError | None = None
+        attempt_payload = payload
         for round_idx in range(max_pre_read_rounds):
-            iterator = self._stream_chat_once(payload)
+            iterator = self._stream_chat_once(attempt_payload)
             pending: list[bytes] = []
             try:
                 for item in iterator:
@@ -288,6 +327,16 @@ class GLMWebClient:
                     raise UpstreamAPIError(502, "上游流式响应提前结束（未产出内容或工具调用）")
             except UpstreamAPIError as exc:
                 last_exc = exc
+                is_spin = isinstance(exc, NativeToolSpinError)
+                if is_spin and spin_retries_left <= 0:
+                    try:
+                        iterator.close()
+                    except Exception:
+                        pass
+                    break
+                if is_spin:
+                    spin_retries_left -= 1
+                attempt_payload = self._payload_with_retry_hint(attempt_payload, is_spin, str(exc))
                 self.logger.warning(
                     "流式预读未产出有效内容，准备重试 round=%s/%s error=%s",
                     round_idx + 1,
@@ -430,13 +479,14 @@ class GLMWebClient:
     def _check_native_tool_spin(self, accumulator: GLMEventAccumulator) -> None:
         if accumulator.has_native_tool_spin(threshold=_native_tool_spin_threshold()):
             self.logger.warning(
-                "检测到上游原生内置工具空转（未产出客户端工具/正文），中止并触发重试 model=%s native_calls=%s",
+                "检测到上游原生内置工具空转（未产出客户端工具/正文），中止并触发重试 model=%s native_calls=%s tools=%s",
                 accumulator.model,
                 accumulator.unallowed_native_tool_count,
+                accumulator.unallowed_native_tool_summary,
             )
-            raise UpstreamAPIError(
+            raise NativeToolSpinError(
                 502,
-                "上游模型陷入内置网页工具循环，未调用客户端工具，已自动中止以便重试",
+                f"上游模型调用内置工具({accumulator.unallowed_native_tool_summary})未调用客户端工具，已自动中止以便重试",
             )
 
     def _raise_for_event_error(self, event: dict[str, object], stream: bool) -> None:
