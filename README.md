@@ -7,7 +7,7 @@
 ## 功能
 
 - **双通道账号池**
-  - `web`：chatglm.cn 网页账号（refresh_token），走网页逆向协议，支持 glm-5.2 / glm-4.7 / glm-4.6 等全套模型及 `-think` / `-search` 变体，自动刷新 token 并写回、device_id 自动轮换防风控
+  - `web`：chatglm.cn 网页账号（refresh_token），走网页逆向协议，支持 glm-5.4 / glm-5.3 / glm-5.3-flash / glm-5.2 / glm-4.7 / glm-4.6 等全套模型及 `-think` / `-search` 变体，自动刷新 token 并写回、device_id 自动轮换防风控
   - `guest`：游客模式（免登录，额度最低，适合试跑）
   - `official`：智谱开放平台 API Key 直连（[open.bigmodel.cn](https://open.bigmodel.cn)），OpenAI 兼容透传
 - **调度**：同优先级轮询 / 优先级顺序，请求失败自动切换下一账号；认证失败冷却、连续失败自动禁用；每账号可设 5h / 7d Token 限额与每日请求限额

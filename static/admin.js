@@ -671,7 +671,7 @@
         <div class="field">
           <label>官方通道模型列表（每行一个）</label>
           <textarea id="s-models" style="min-height:120px">${esc((s.official_models || []).join("\n"))}</textarea>
-          <div class="hint">请求的模型名命中此列表且存在官方 Key 账号时，可路由到官方通道。网页通道支持的模型：${fmtNum(data.web_models.length)} 个（glm-5.2 / glm-4.7 等及 -think / -search 变体）</div>
+          <div class="hint">请求的模型名命中此列表且存在官方 Key 账号时，可路由到官方通道。网页通道支持的模型：${fmtNum(data.web_models.length)} 个（glm-5.4 / glm-5.3 / glm-5.2 / glm-4.7 等及 -think / -search 变体）</div>
         </div>
         <div style="display:flex;justify-content:flex-end">
           <button class="btn primary" id="s-save">保存设置</button>

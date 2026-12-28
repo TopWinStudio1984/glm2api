@@ -8,7 +8,7 @@ from bisect import insort
 from dataclasses import dataclass, field
 from logging import Logger
 
-from ..config import AppConfig
+from ..config import AppConfig, WEB_SELECTED_MODELS
 from ..core.openai_compat import gen_chatcmpl_id, system_fingerprint
 from ..core.tokenizer import estimate_completion_tokens
 from ..logging_utils import debug_dump
@@ -468,6 +468,22 @@ def resolve_chat_mode(model: str, reasoning_effort: object, deep_research: objec
 
 def resolve_networking(model: str, web_search: object) -> bool:
     return bool(web_search) or model_requests_search(model)
+
+
+def resolve_web_model_meta(model: str, reasoning_effort: object) -> tuple[str, str, str] | None:
+    """新一代网页模型通过 meta_data.selected_model 选模型：
+
+    - 默认对齐网页端普通对话：chat_mode=main_chat, reasoning_effort=low
+    - `-think` 变体或显式指定非 low/none 的 reasoning_effort：chat_mode=deep_thinking
+    """
+    base_model, features = split_model_features(model)
+    if base_model.lower() not in WEB_SELECTED_MODELS:
+        return None
+    effort = str(reasoning_effort or "").strip().lower()
+    wants_thinking = "think" in features or effort not in ("", "none", "low")
+    if wants_thinking:
+        return base_model, "deep_thinking", effort if effort not in ("", "none") else "medium"
+    return base_model, "main_chat", "low"
 
 
 @dataclass

@@ -33,6 +33,7 @@ from .translator import (
     resolve_chat_mode,
     resolve_networking,
     resolve_upstream_model,
+    resolve_web_model_meta,
 )
 
 
@@ -410,6 +411,26 @@ class GLMWebClient:
             model=requested_model,
             web_search=openai_payload.get("web_search"),
         )
+        meta_data: dict[str, object] = {
+            "channel": "",
+            "chat_mode": chat_mode,
+            "draft_id": "",
+            "if_plus_model": True,
+            "input_question_type": "xxxx",
+            "is_networking": is_networking,
+            "is_test": False,
+            "platform": "pc",
+            "quote_log_id": "",
+            "cogview": {"rm_label_watermark": False},
+        }
+        selected_meta = resolve_web_model_meta(
+            requested_model, openai_payload.get("reasoning_effort")
+        )
+        if selected_meta is not None:
+            selected_model, meta_chat_mode, reasoning_effort = selected_meta
+            meta_data["selected_model"] = selected_model
+            meta_data["chat_mode"] = meta_chat_mode
+            meta_data["reasoning_effort"] = reasoning_effort
 
         request_body = json.dumps(
             {
@@ -418,18 +439,7 @@ class GLMWebClient:
                 "project_id": "",
                 "chat_type": "user_chat",
                 "messages": converted_messages,
-                "meta_data": {
-                    "channel": "",
-                    "chat_mode": chat_mode,
-                    "draft_id": "",
-                    "if_plus_model": True,
-                    "input_question_type": "xxxx",
-                    "is_networking": is_networking,
-                    "is_test": False,
-                    "platform": "pc",
-                    "quote_log_id": "",
-                    "cogview": {"rm_label_watermark": False},
-                },
+                "meta_data": meta_data,
             },
             ensure_ascii=False,
             separators=(",", ":"),

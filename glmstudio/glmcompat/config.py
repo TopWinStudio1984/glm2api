@@ -16,6 +16,9 @@ GUEST_REFRESH_TOKEN_MARKER = "__glm_guest__"
 DEFAULT_BLOCKED_TOOL_NAMES = ()
 BUILTIN_EXPOSED_MODELS = (
     "cogView-4-250304",
+    "glm-5.4",
+    "glm-5.3",
+    "glm-5.3-flash",
     "glm-5.2",
     "glm-5.1",
     "glm-5v-turbo",
@@ -37,6 +40,8 @@ BUILTIN_EXPOSED_MODELS = (
     "glm-deep-research",
     DEFAULT_IMAGE_MODEL_NAME,
 )
+# 网页端通过 meta_data.selected_model 选择的新一代模型（默认 main_chat + low 推理强度）
+WEB_SELECTED_MODELS = frozenset({"glm-5.4", "glm-5.3", "glm-5.3-flash"})
 MODEL_VARIANT_EXCLUDED_MODELS = {
     "cogView-4-250304",
     DEFAULT_IMAGE_MODEL_NAME,

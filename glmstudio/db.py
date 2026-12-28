@@ -78,6 +78,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_disable_threshold": 3,
     "prefer_official": False,           # 模型同时可路由时优先走官方 API
     "official_models": [
+        "glm-5.4", "glm-5.3", "glm-5.3-flash",
         "glm-4.6", "glm-4.5", "glm-4.5-air", "glm-4.5-flash",
         "glm-4-plus", "glm-4-air", "glm-4-flash", "glm-4-flashx",
         "glm-4-long", "glm-4v-plus", "glm-4v-flash",
