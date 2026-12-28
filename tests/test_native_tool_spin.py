@@ -339,7 +339,7 @@ class ImageRoutingReplayTests(WebClientTestCase):
         self.assertEqual([i["file_id"] for i in first["image"]], ["new", "second"])
         self.assertEqual(first["image"], retry["image"])
         self.assertIn('invoke name="exec_command"', retry["text"])
-        self.assertIn("Platform URL-opening", retry["text"])
+        self.assertIn("Never use platform URL/browser tools", retry["text"])
 
     def test_open_url_then_generate_image_recovers_within_budget(self):
         responses = []
@@ -363,6 +363,37 @@ class ImageRoutingReplayTests(WebClientTestCase):
         retry_bodies = [json.loads(call.args[0].data) for call in send.call_args_list[1:]]
         self.assertIn("image", [b["type"] for b in retry_bodies[0]["messages"][0]["content"]])
         self.assertNotIn("image", [b["type"] for b in retry_bodies[1]["messages"][0]["content"]])
+
+    def test_edit_image_then_sandbox_recovers_without_local_path(self):
+        self.payload["messages"][-1]["content"][0]["text"] = (
+            '读取图片 <image name=[Image #1] path="/data/shot.png"> 提取信息 </image>'
+        )
+        responses = []
+        for name in ("edit_image", "execute_sandbox_code", None):
+            events = [_native_tool_event(name, "n-" + str(len(responses)))] if name else []
+            events.append(_text_event("读取完成", status="finish"))
+            response = io.BytesIO("".join(f"data: {json.dumps(e)}\n\n" for e in events).encode())
+            response.headers = {}
+            responses.append(response)
+
+        def upload(url, is_image, **kwargs):
+            file_id = url.split(",")[-1]
+            return {"is_image": is_image, "file_id": file_id, "file_url": f"https://example.invalid/{file_id}"}
+
+        with patch.object(self.client, "_upload_file_reference", side_effect=upload), \
+                patch("urllib.request.urlopen", side_effect=responses) as send, \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GLM_NATIVE_SPIN_RETRIES", None)
+            os.environ.pop("GLM_STREAM_PREREAD_MAX_ROUNDS", None)
+            chunks = b"".join(self.client.stream_chat_completion(self.payload)).decode()
+        self.assertEqual(send.call_count, 3)
+        self.assertIn("读取完成", chunks)
+        bodies = [json.loads(call.args[0].data) for call in send.call_args_list]
+        last_text = bodies[2]["messages"][0]["content"][0]["text"]
+        self.assertNotIn("image", [b["type"] for b in bodies[2]["messages"][0]["content"]])
+        self.assertNotIn("/data/shot.png", last_text)
+        self.assertIn("exec_command", last_text)
+        self.assertIn("No image pixels", last_text)
 
     def test_view_image_result_forwarded_once_without_base64_text(self):
         self.payload = responses_to_openai({

@@ -12,5 +12,6 @@ services:
       # 管理面板登录密钥（在部署机的 .env 里设置，不设置则首次启动自动生成）
       ADMIN_KEY: "${ADMIN_KEY:-}"
       PORT: "8000"
+      GLM_NATIVE_SPIN_RETRIES: "${GLM_NATIVE_SPIN_RETRIES:-3}"
     volumes:
       - ./data:/app/data

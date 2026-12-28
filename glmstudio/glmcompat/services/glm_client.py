@@ -26,7 +26,12 @@ from typing import Callable
 from .. import __version__
 from ..config import AppConfig
 from ..logging_utils import debug_dump
-from ..utils.tool_protocol import NATIVE_IMAGE_TOOL_NAMES, serialize_tool_call_block
+from ..utils.tool_protocol import (
+    NATIVE_IMAGE_TOOL_NAMES,
+    extract_local_image_paths,
+    serialize_tool_call_block,
+    strip_local_image_path_hints,
+)
 from .glm_auth import GLMAccessTokenManager, build_sign
 from .translator import (
     BLOCKED_NATIVE_TOOL_NAMES,
@@ -202,7 +207,7 @@ class GLMWebClient:
         # escalating to cross-account failover in public_api.call_with_failover.
         # Native-tool spin is retried with an explicit corrective instruction and
         # bounded budget (repeating the identical prompt deterministically loops).
-        spin_retries_left = max(0, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "2")))
+        spin_retries_left = max(0, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "3")))
         max_attempts = max(1, int(os.environ.get("GLM_CHAT_SAME_ACCOUNT_RETRIES", str(spin_retries_left + 1))))
         last_exc: UpstreamAPIError | None = None
         attempt_payload = payload
@@ -260,24 +265,45 @@ class GLMWebClient:
         cloned = dict(payload)
         messages = [dict(m) for m in list(payload.get("messages", [])) if isinstance(m, dict)]  # type: ignore[union-attr]
         if isinstance(exc, NativeToolSpinError):
-            example = self._example_tool_call(tools)
+            spin_tools = exc.payload.get("native_tool_names", [])
+            spin_names = [str(n) for n in spin_tools] if isinstance(spin_tools, list) else []
+            preferred_tools = self._preferred_client_tools(tools)
+            example = self._example_tool_call(preferred_tools or tools)
             example_text = f" Emit exactly this structure (replace placeholder values as needed):\n{example}" if example else ""
             hint = (
-                "[Proxy correction] Platform URL-opening and other built-in tools are unavailable. "
+                "[Proxy correction] Platform built-in tools (browser/URL opening, image editing/generation, "
+                "and platform code sandbox) are disabled and cannot access the user's machine or project. "
                 "Continue the user's task using only the declared client tools. Do not narrate a plan; "
                 f"emit one DSML tool call directly in visible assistant text.{example_text}"
             )
             if NATIVE_IMAGE_TOOL_NAMES.intersection(exc.payload.get("native_tool_names", [])):
                 cloned["_glm_image_fallback"] = True
+                local_paths: set[str] = set()
+                for msg in messages:
+                    if msg.get("role") == "user":
+                        local_paths.update(extract_local_image_paths(msg.get("content")))
+                for i, msg in enumerate(messages):
+                    if msg.get("role") == "user":
+                        messages[i] = {**msg, "content": strip_local_image_path_hints(msg.get("content"), local_paths)}
+                exec_name = next((n for n in ("exec_command", "bash", "shell") if n in preferred_tools), None)
+                read_step = (
+                    f" If you need to inspect files or images on the user's machine, call the client tool `{exec_name}` now."
+                    if exec_name
+                    else " Call a declared client tool to inspect local files if needed."
+                )
                 hint += (
                     " No image pixels are attached to this retry. Do not call image generation or URL-opening tools. "
-                    "Use the text and available client tools, do not claim to have seen the image, "
-                    "and ask for missing details if necessary."
+                    f"Do not try to open a local image file path with platform tools.{read_step} "
+                    "Do not claim to have seen an image you cannot read."
                 )
             elif "open_url" in exc.payload.get("native_tool_names", []):
                 hint += (
                     " Never use platform URL/browser tools to open a local filesystem path. "
                     "If an image is attached in the message above, inspect its pixels directly and answer or call a client tool."
+                )
+            elif any("sandbox" in name for name in spin_names):
+                hint += (
+                    " Never use the platform sandbox to run code. Execute commands only via the declared client tool."
                 )
         else:
             hint = (
@@ -287,6 +313,17 @@ class GLMWebClient:
         messages.append({"role": "developer", "content": hint})
         cloned["messages"] = messages
         return cloned
+
+    @staticmethod
+    def _preferred_client_tools(tools: list[dict[str, object]] | None) -> list[dict[str, object]]:
+        preferred_order = ("exec_command", "bash", "shell", "write_stdin", "apply_patch", "view_image")
+        ordered: list[dict[str, object]] = []
+        for name in preferred_order:
+            for tool in tools or []:
+                fn = tool.get("function") if isinstance(tool, dict) else None
+                if isinstance(fn, dict) and fn.get("name") == name:
+                    ordered.append(tool)
+        return ordered
 
     def _chat_completion_once(self, payload: dict[str, object]) -> tuple[dict[str, object], str | None]:
         _, allowed_tool_names = self._resolve_tools(payload)
@@ -370,7 +407,7 @@ class GLMWebClient:
         reasoning-only failures raise UpstreamAPIError BEFORE headers are sent to the
         caller, so public_api.call_with_failover can switch to another account.
         """
-        spin_retries_left = max(0, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "2")))
+        spin_retries_left = max(0, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "3")))
         max_pre_read_rounds = max(1, int(os.environ.get("GLM_STREAM_PREREAD_MAX_ROUNDS", str(spin_retries_left + 1))))
         last_exc: UpstreamAPIError | None = None
         attempt_payload = payload

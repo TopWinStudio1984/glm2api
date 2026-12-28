@@ -17,7 +17,62 @@ BLOCKED_NATIVE_TOOL_NAMES = {
     "web_search",
     "browse",
     "open_link",
+    "execute_sandbox_code",
+    "sandbox_code",
 }
+
+IMAGE_TAG_RE = re.compile(r"<image\b[^>]*>", re.IGNORECASE)
+IMAGE_PATH_ATTR_RE = re.compile(r"\bpath\s*=\s*[\"']([^\"'\r\n]+)[\"']", re.IGNORECASE)
+
+
+def extract_local_image_paths(content: object) -> set[str]:
+    """Local file paths referenced by <image path="..."> tags in user text."""
+    if isinstance(content, str):
+        texts = [content]
+    elif isinstance(content, list):
+        texts = [str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text"]
+    else:
+        return set()
+    paths: set[str] = set()
+    for text in texts:
+        for tag in IMAGE_TAG_RE.findall(text):
+            if tag.startswith("</"):
+                continue
+            match = IMAGE_PATH_ATTR_RE.search(tag)
+            if match and re.match(r"^(?:/(?!/)|[a-zA-Z]:[\\/])", match.group(1).strip()):
+                paths.add(match.group(1).strip())
+    return paths
+
+
+def strip_local_image_path_hints(content: object, paths: set[str]) -> object:
+    """Remove <image path=...> tags/paths once pixel attachments are dropped.
+
+    Otherwise the model tries to open an unreachable client filesystem path with
+    platform sandbox/browser tools.
+    """
+    if not paths:
+        return content
+    if isinstance(content, str):
+        text = IMAGE_TAG_RE.sub(lambda m: "" if _tag_matches(m.group(0), paths) else m.group(0), content)
+        for path in paths:
+            text = text.replace(path, "[image attachment omitted]")
+        return text
+    if isinstance(content, list):
+        updated: list[object] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                new_text = strip_local_image_path_hints(str(item.get("text", "")), paths)
+                if str(new_text).strip():
+                    updated.append({**item, "text": new_text})
+            else:
+                updated.append(item)
+        return updated
+    return content
+
+
+def _tag_matches(tag: str, paths: set[str]) -> bool:
+    match = IMAGE_PATH_ATTR_RE.search(tag)
+    return bool(match and match.group(1).strip() in paths)
 SERVER_SIDE_TOOL_NAMES: set[str] = set()
 
 CANONICAL_TOOL_CALL_EXAMPLE = "\n".join(
@@ -132,6 +187,7 @@ def build_tool_call_instructions(
         f"Your only executable tools in this environment are: {available_xml_names}" + (
             f" and {available_server_names} (server-side)" if server_tools else ""
         ) + ".",
+        "Platform built-in browser/URL, image-editing/generation, and sandbox/code-execution tools are disabled here; never invoke them.",
         "All file reading, command execution, web access, and URL fetching must be done by emitting a tool call to one of the declared tools above.",
         "When you want to act, emit the tool call immediately in your assistant response. Do not narrate plans to try or switch tools.",
         "Tool results arrive in subsequent tool_result messages from the client; never claim a tool failed unless a tool_result message says so.",

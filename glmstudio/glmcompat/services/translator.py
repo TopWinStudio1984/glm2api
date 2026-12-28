@@ -589,7 +589,9 @@ def convert_messages(
                 f"{prompt}\n\n"
                 "# IMAGE INPUT SAFETY RULE\n"
                 "The attached image(s) are READ-ONLY reference screenshots for analysis. "
-                "For UI changes, modify project code using declared client tools. Never change the reference pixels."
+                "Inspect their pixels directly from the attachment. "
+                "Do not use platform browser/URL tools or platform sandbox to open or read image paths. "
+                "For file inspection or UI changes, use the declared client tools via DSML. Never change the reference pixels."
             )
         reminder = build_tool_call_reminder(
             sorted(available_tool_names),
