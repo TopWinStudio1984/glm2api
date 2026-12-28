@@ -7,7 +7,7 @@ services:
     container_name: glm-studio
     restart: unless-stopped
     ports:
-      - "${GLM_PORT:-8000}:8000"
+      - "${GLM_PORT:-7846}:8000"
     environment:
       # 管理面板登录密钥（在部署机的 .env 里设置，不设置则首次启动自动生成）
       ADMIN_KEY: "${ADMIN_KEY:-}"
