@@ -263,6 +263,7 @@ class GLMWebClient:
     ) -> dict[str, object]:
         """Keep the last real user turn intact, including attachment error handling."""
         cloned = dict(payload)
+        cloned["_glm_retry_count"] = int(payload.get("_glm_retry_count") or 0) + 1
         messages = [dict(m) for m in list(payload.get("messages", [])) if isinstance(m, dict)]  # type: ignore[union-attr]
         if isinstance(exc, NativeToolSpinError):
             spin_tools = exc.payload.get("native_tool_names", [])
@@ -271,12 +272,11 @@ class GLMWebClient:
             example = self._example_tool_call(preferred_tools or tools)
             example_text = f" Emit exactly this structure (replace placeholder values as needed):\n{example}" if example else ""
             hint = (
-                "[Proxy correction] Platform built-in tools (browser/URL opening, image editing/generation, "
-                "and platform code sandbox) are disabled and cannot access the user's machine or project. "
-                "Continue the user's task using only the declared client tools. Do not narrate a plan; "
+                "[Proxy correction] Only the declared client DSML tools below can act on the user's machine, "
+                "files, commands, URLs, and images. Do not use any other tool channel. Do not narrate a plan; "
                 f"emit one DSML tool call directly in visible assistant text.{example_text}"
             )
-            if NATIVE_IMAGE_TOOL_NAMES.intersection(exc.payload.get("native_tool_names", [])):
+            if NATIVE_IMAGE_TOOL_NAMES.intersection(spin_names):
                 cloned["_glm_image_fallback"] = True
                 local_paths: set[str] = set()
                 for msg in messages:
@@ -284,26 +284,34 @@ class GLMWebClient:
                         local_paths.update(extract_local_image_paths(msg.get("content")))
                 for i, msg in enumerate(messages):
                     if msg.get("role") == "user":
-                        messages[i] = {**msg, "content": strip_local_image_path_hints(msg.get("content"), local_paths)}
+                        path_list = sorted(local_paths)
+                        notes = [
+                            f"[客户端本地图像路径（非 URL，仅供客户端 exec_command 工具读取）: {p}]"
+                            for p in path_list
+                        ]
+                        messages[i] = {
+                            **msg,
+                            "content": strip_local_image_path_hints(msg.get("content"), local_paths),
+                            "_glm_notes": list(msg.get("_glm_notes") or []) + notes,
+                        }
                 exec_name = next((n for n in ("exec_command", "bash", "shell") if n in preferred_tools), None)
                 read_step = (
-                    f" If you need to inspect files or images on the user's machine, call the client tool `{exec_name}` now."
+                    f" To inspect local files or image pixels on the user's machine, call `{exec_name}` via DSML now."
                     if exec_name
                     else " Call a declared client tool to inspect local files if needed."
                 )
                 hint += (
-                    " No image pixels are attached to this retry. Do not call image generation or URL-opening tools. "
-                    f"Do not try to open a local image file path with platform tools.{read_step} "
-                    "Do not claim to have seen an image you cannot read."
+                    " No image pixels are attached on this retry. Work from the image details already visible earlier, "
+                    f"or read local files with the declared client tool.{read_step}"
                 )
-            elif "open_url" in exc.payload.get("native_tool_names", []):
+            elif "open_url" in spin_names:
                 hint += (
-                    " Never use platform URL/browser tools to open a local filesystem path. "
-                    "If an image is attached in the message above, inspect its pixels directly and answer or call a client tool."
+                    " Attached image pixels in this conversation are directly visible to you—inspect them directly. "
+                    "Local paths are files on the user's machine, not URLs; read them only with a declared client tool."
                 )
             elif any("sandbox" in name for name in spin_names):
                 hint += (
-                    " Never use the platform sandbox to run code. Execute commands only via the declared client tool."
+                    " Execute all commands only via the declared client shell/command tool."
                 )
         else:
             hint = (
@@ -740,18 +748,32 @@ class GLMWebClient:
                 remaining = [p for p in content if not (isinstance(p, dict) and p.get("type") == "image_url")]
                 # Only a fresh view_image result may supply pixels. Do not fetch
                 # URLs supplied by tool output or replay previous tool screenshots.
+                # view_image is an explicit client request for pixels, so keep it
+                # even on image_fallback retries where user attachments are dropped.
                 if (
                     i > max(last_user, last_assistant)
                     and msg.get("name") == "view_image"
                     and can_view_images
-                    and not image_fallback
                 ):
                     inline = [p for p in content if _is_inline_image(p)]
                     tool_results.extend(p["image_url"]["url"] for p in inline)
-                    remaining.extend(inline)
+                    if remaining or not inline:
+                        remaining.extend(inline)
+                    msg = {**msg, "_glm_images_attached": len(inline)}
                 if len(remaining) == len(content):
+                    messages[i] = msg
                     continue
-            elif i == last_user:
+                if msg.get("name") == "view_image":
+                    remaining = [
+                        *remaining,
+                        {
+                            "type": "text",
+                            "text": "[该 view_image 工具曾成功返回图像，本次请求未重复附带其像素，并非返回空图像；如需重新查看像素，请使用声明的客户端工具读取文件。]",
+                        },
+                    ]
+                messages[i] = {**msg, "content": remaining}
+                continue
+            if i == last_user:
                 current = sum(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
                 if not image_fallback or not current:
                     continue
@@ -830,6 +852,16 @@ class GLMWebClient:
         )
         if selected_meta is not None:
             selected_model, meta_chat_mode, reasoning_effort = selected_meta
+            # deep_thinking on tool-enabled -think variants occasionally fixates on
+            # native built-in tools. Once a native-tool spin occurred, fall back to
+            # main_chat + low for corrective retries instead of repeating 4 deep loops.
+            if (
+                filtered_tools
+                and meta_chat_mode == "deep_thinking"
+                and int(openai_payload.get("_glm_retry_count") or 0) >= 1
+                and os.environ.get("GLM_THINK_SPIN_DOWNGRADE", "1").strip().lower() not in ("0", "false", "no")
+            ):
+                meta_chat_mode, reasoning_effort = "main_chat", "low"
             meta_data["selected_model"] = selected_model
             meta_data["chat_mode"] = meta_chat_mode
             meta_data["reasoning_effort"] = reasoning_effort

@@ -95,6 +95,8 @@ docker compose logs -f
 - **思考深度（推理强度）说明**：对网页端新一代模型 `glm-5.4` / `glm-5.3` / `glm-5.3-flash`（含对应 `-think` 变体）：
   - 普通模型名（如 `glm-5.4`）在**携带客户端工具 `tools`** 时，为避免上游触发内置工具空转，默认强制使用 `main_chat` + `low`（即使客户端设置 `reasoning_effort="high"` 也会被覆盖）。
   - 想让**带工具请求走高思考深度**，使用 `-think` 后缀模型：`glm-5.4-think`、`glm-5.3-think`（或 `glm-5.3-flash-think`）。它们会绕过强制 `low`，发送 `chat_mode="deep_thinking"`，上游 `reasoning_effort` 为 `"max"`（未指定或 `low` 时）或客户端指定值（如 Codex 的 `"high"`）。
+  - 为避免 `deep_thinking` 在带工具时反复触发上游内置工具空转，`-think` 首轮发生原生内置工具空转后，后续重试会自动降级到 `main_chat` + `low`（可用 `GLM_THINK_SPIN_DOWNGRADE=0` 关闭）。
+  - `view_image` 工具返回的图像在当轮会作为视觉附件上传，并在 `tool_result` 文本中明确标注“像素已附带”；历史轮次或未重复附带像素时也会明确说明“并非返回空图像”，避免模型误判工具失败后反复调用平台内置工具导致 502、进而被上层网关标记冷却（503）。
   - 不带 `tools` 时，普通模型收到 `high` / `medium` 会走 `thinking` + `high`。
   - `glm-5.2` 属于旧一代网页协议：`-think` 变体通过 `chat_mode="zero"` 走旧版深度思考通道，与 5.3 / 5.4 的 `selected_model` + `deep_thinking` 机制不同。
 - 已适配 chatglm 网页端「增量块 + finish 全量快照」的事件格式，流式输出与最终非流式结果保持一致（修复旧版按快照长度切片导致前半段正文/思考丢失的问题）。

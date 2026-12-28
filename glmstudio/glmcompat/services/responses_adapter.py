@@ -626,6 +626,21 @@ class ResponsesStreamAccumulator:
         events.append("data: [DONE]\n\n")
         return events
 
+    def fail(self, message: str) -> list[str]:
+        """Emit a terminal response.failed event instead of a completed response."""
+        if self._finished:
+            return []
+        self._finished = True
+        failed = self._base_response("failed")
+        failed["error"] = {
+            "code": "upstream_error",
+            "message": message,
+        }
+        return [
+            self._sse("response.failed", failed),
+            "data: [DONE]\n\n",
+        ]
+
     def _sse(self, event_type: str, data: dict[str, object]) -> str:
         if data.get("object") == "response":
             event_payload: dict[str, object] = {"type": event_type, "response": data, "response_id": self.response_id}

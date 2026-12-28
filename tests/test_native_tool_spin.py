@@ -173,7 +173,7 @@ class WebClientTestCase(unittest.TestCase):
 
 class SpinAndStreamRetryTests(WebClientTestCase):
     def test_native_spin_aborts_with_502(self):
-        client = self._client()
+        client = WebClientTestCase()._client()
         client._resolve_tools = lambda payload: (TOOLS, {"exec_command"})  # type: ignore[attr-defined]
 
         class _Q:
@@ -347,7 +347,7 @@ class ImageRoutingReplayTests(WebClientTestCase):
         self.assertEqual([i["file_id"] for i in first["image"]], ["new", "second"])
         self.assertEqual(first["image"], retry["image"])
         self.assertIn('invoke name="exec_command"', retry["text"])
-        self.assertIn("Never use platform URL/browser tools", retry["text"])
+        self.assertIn("not URLs", retry["text"])
 
     def test_open_url_then_generate_image_recovers_within_budget(self):
         responses = []
@@ -399,7 +399,8 @@ class ImageRoutingReplayTests(WebClientTestCase):
         bodies = [json.loads(call.args[0].data) for call in send.call_args_list]
         last_text = bodies[2]["messages"][0]["content"][0]["text"]
         self.assertNotIn("image", [b["type"] for b in bodies[2]["messages"][0]["content"]])
-        self.assertNotIn("/data/shot.png", last_text)
+        self.assertIn("/data/shot.png", last_text)
+        self.assertIn("非 URL", last_text)
         self.assertIn("exec_command", last_text)
         self.assertIn("No image pixels", last_text)
 
@@ -421,14 +422,21 @@ class ImageRoutingReplayTests(WebClientTestCase):
             ],
         })
         first, retry = self.replay("image_gen")
-        self.assertEqual(self.uploads, ["data:image/png;base64,original", "data:image/png;base64,crop"])
+        self.assertEqual(
+            self.uploads,
+            ["data:image/png;base64,original", "data:image/png;base64,crop", "data:image/png;base64,crop"],
+        )
         self.assertEqual([i["file_id"] for i in first["image"]], ["original", "crop"])
         self.assertIn("工具图片=1", self.logs)
-        self.assertNotIn("image", retry)
+        # Explicit view_image pixels are still forwarded on fallback retries so
+        # the model never concludes that view_image returned an empty image.
+        self.assertIn("crop", [i["file_id"] for i in retry["image"]])
         self.assertIn("局部截图", retry["text"])
+        self.assertIn("图像像素已作为本轮视觉附件附带", retry["text"])
         self.payload["messages"].append({"role": "user", "content": "继续下一步"})
         followup, = self.replay()
         self.assertNotIn("image", followup)
+        self.assertIn("本次请求未重复附带其像素，并非返回空图像", followup["text"])
 
     def test_specific_tool_does_not_assume_local_access(self):
         self.payload["messages"][-1]["content"][0]["text"] += '<image path="/tmp/shot.png">'
@@ -505,6 +513,39 @@ class WebSearchDeclarationAndImageTagTests(unittest.TestCase):
 
         text_only = convert_messages([{"role": "user", "content": "查看目录"}], TOOLS)[0]["content"][0]["text"]  # type: ignore[index]
         self.assertNotIn("IMAGE INPUT SAFETY RULE", text_only)
+
+    def test_think_spin_retry_downgrades_chat_mode_for_tool_turns(self):
+        captured: list[dict] = []
+
+        def capture(urlopen_req, timeout=None):
+            captured.append(json.loads(urlopen_req.data))
+            raise RuntimeError("stop before stream")
+
+        client = WebClientTestCase()._client()
+        client.config.model_aliases = {}
+        client.config.glm_assistant_id = "test-assistant"
+        client.config.glm_busy_max_retries = 0
+        client.config.chat_stream_url = "https://example.invalid/chat"
+        client.config.request_timeout = 5
+        client.config.glm_guest_max_retries = 0
+        client.config.glm_max_retries = 0
+        client.auth = MagicMock()
+        client.auth.get_account_count.return_value = 1
+        client.auth.get_browser_headers.return_value = {}
+        client._prepare_chat_response = lambda r: r
+        payload = {
+            "model": "glm-5.4-think",
+            "reasoning_effort": "high",
+            "tools": TOOLS,
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        for extra in ({}, {"_glm_retry_count": 1}):
+            with patch("urllib.request.urlopen", side_effect=capture), self.assertRaises(RuntimeError):
+                client._open_chat_stream({**payload, **extra}, preferred_account_index=0)
+        self.assertEqual(captured[0]["meta_data"]["chat_mode"], "deep_thinking")
+        self.assertEqual(captured[0]["meta_data"]["reasoning_effort"], "high")
+        self.assertEqual(captured[1]["meta_data"]["chat_mode"], "main_chat")
+        self.assertEqual(captured[1]["meta_data"]["reasoning_effort"], "low")
 
     def test_edit_image_blocked_from_declared_tools(self):
         from glmstudio.glmcompat.utils.tool_protocol import BLOCKED_NATIVE_TOOL_NAMES, filter_tools

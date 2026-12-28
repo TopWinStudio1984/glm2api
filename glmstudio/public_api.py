@@ -530,7 +530,10 @@ def openai_responses(request: Request, payload: dict = Body(...)):
         db.add_event({"key_id": ctx.id, "key_name": ctx.name, "model": model,
                       "status": "error", "error": str(exc), "latency_ms": int((time.time() - start) * 1000),
                       "client_ip": _client_ip(request)})
-        return _error_response(f"上游调用失败: {exc}", 502)
+        status_code = int(getattr(exc, "status_code", 0) or 502)
+        if status_code < 400 or status_code > 599:
+            status_code = 502
+        return _error_response(f"上游调用失败: {exc}", status_code)
 
     requested_model = str(payload.get("model", model))
     recorder = _UsageRecorder(db, pool, rt, ctx, model, stream, _client_ip(request), start)
@@ -562,7 +565,8 @@ def openai_responses(request: Request, payload: dict = Body(...)):
                                 yield event.encode("utf-8")
             except Exception as exc:  # noqa: BLE001
                 status, error = "error", str(exc)
-                yield f'data: {json.dumps({"type": "error", "message": error})}\n\n'.encode()
+                for event in accumulator.fail(error):
+                    yield event.encode("utf-8")
             finally:
                 recorder.finish(status, error)
                 try:

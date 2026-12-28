@@ -80,7 +80,7 @@ def extract_text_content(content: object) -> str:
             text_parts.append(CODEX_IMAGE_TAG_PATTERN.sub(_replace_codex_image_open_tag, str(item.get("text", ""))))
         elif item_type == "image_url":
             # Never inline data:image/...;base64,... into prompt text (bloats tokens & logs).
-            text_parts.append("[图片]")
+            text_parts.append(str(item.get("_note") or "[图片]"))
         elif item_type == "file":
             file_info = item.get("file_url")
             if isinstance(file_info, dict):
@@ -498,6 +498,7 @@ def convert_messages(
     latest_user_url: str | None = extract_recent_user_url(messages)
     valid_tool_call_ids: set[str] = set()
     repaired_tool_call_ids: set[str] = set()
+    attached_tool_images = 0
     for message in messages:
         role = str(message.get("role", "user"))
         content = message.get("content")
@@ -542,7 +543,31 @@ def convert_messages(
                 continue
             role = "user"
             tool_name = str(message.get("name", "")).strip() or "unknown_tool"
-            tool_result_text = extract_text_content(content)
+            if isinstance(content, list):
+                content_for_text: list[object] = []
+                tool_images = sum(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
+                attached = message.get("_glm_images_attached", 0)
+                attached = max(0, int(attached)) if isinstance(attached, (int, float)) else 0
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        if attached > 0:
+                            content_for_text.append({**part, "_note": "[图像像素已作为本轮视觉附件附带，可直接查看]"})
+                            attached -= 1
+                            attached_tool_images += 1
+                        else:
+                            note = (
+                                "[历史图像工具结果：本次请求未重复附带其像素，并非工具返回为空；如需重新查看像素，请使用声明的客户端工具读取文件]"
+                                if tool_name == "view_image"
+                                else "[历史工具图像本次未重复附带]"
+                            )
+                            content_for_text.append({**part, "_note": note})
+                    else:
+                        content_for_text.append(part)
+                if not content_for_text and tool_images:
+                    content_for_text = [{"type": "text", "text": "[工具返回了图像，本次未附带像素；请使用客户端工具读取文件。]"}]
+            else:
+                content_for_text = content
+            tool_result_text = extract_text_content(content_for_text) or "[工具已执行，无文本输出]"
             content = serialize_tool_result_block(
                 tool_call_id=tool_call_id or message.get("tool_call_id", "unknown"),
                 tool_name=tool_name,
@@ -558,9 +583,15 @@ def convert_messages(
                 continue
         if text:
             processed.append({"role": role, "content": text})
+        notes = message.get("_glm_notes")
+        if isinstance(notes, list):
+            for note in notes:
+                if isinstance(note, str) and note.strip():
+                    processed.append({"role": "user", "content": note.strip()})
 
     transcript_parts: list[str] = []
 
+    has_images = _messages_contain_images(messages) or attached_tool_images > 0
     if tools and tool_choice_policy.get("mode") != "none":
         transcript_parts.append(
             tools_to_prompt(
@@ -588,10 +619,9 @@ def convert_messages(
             prompt = (
                 f"{prompt}\n\n"
                 "# IMAGE INPUT SAFETY RULE\n"
-                "The attached image(s) are READ-ONLY reference screenshots for analysis. "
-                "Inspect their pixels directly from the attachment. "
-                "Do not use platform browser/URL tools or platform sandbox to open or read image paths. "
-                "For file inspection or UI changes, use the declared client tools via DSML. Never change the reference pixels."
+                "Attached image pixels are included directly in this conversation as READ-ONLY visual input. "
+                "Inspect the attached pixels directly and never treat a successful view_image result as empty. "
+                "When additional local files must be read, use only the declared client tools via DSML."
             )
         reminder = build_tool_call_reminder(
             sorted(available_tool_names),

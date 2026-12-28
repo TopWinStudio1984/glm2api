@@ -187,8 +187,8 @@ def build_tool_call_instructions(
         f"Your only executable tools in this environment are: {available_xml_names}" + (
             f" and {available_server_names} (server-side)" if server_tools else ""
         ) + ".",
-        "Platform built-in browser/URL, image-editing/generation, and sandbox/code-execution tools are disabled here; never invoke them.",
-        "All file reading, command execution, web access, and URL fetching must be done by emitting a tool call to one of the declared tools above.",
+        "Only the declared client tools above are connected to the user's machine and project.",
+        "All file reading, command execution, local image inspection, web access, and URL fetching must be done by emitting a tool call to one of the declared tools above.",
         "When you want to act, emit the tool call immediately in your assistant response. Do not narrate plans to try or switch tools.",
         "Tool results arrive in subsequent tool_result messages from the client; never claim a tool failed unless a tool_result message says so.",
     ]
@@ -231,7 +231,7 @@ def build_tool_call_instructions(
             "",
             "Rules:",
             "- Do not invent tool names outside the declared list.",
-            "- Use only the declared client tools, not platform built-ins.",
+            "- Use only the declared client tools above for every action.",
             "- To fetch a URL or search the web, pass the URL or query as a parameter of a declared shell/file/code tool (for example via curl or python) only if such a tool is declared; otherwise state briefly that the capability is unavailable.",
             "- If you decide to call a tool, emit the call directly instead of describing what you will try.",
             "- Never output tool-call display text such as `⚙ tool_name [...]`; output only the executable DSML block.",
