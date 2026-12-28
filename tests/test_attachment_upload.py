@@ -101,6 +101,8 @@ class AttachmentUploadTests(unittest.TestCase):
                     {"type": "text", "text": "描述图片"},
                     {"type": "image_url", "image_url": {"url": data_url}},
                     {"type": "image_url", "image_url": {"url": data_url}},
+                    # A different data URL for the same bytes must not add a second web reference.
+                    {"type": "image_url", "image_url": {"url": data_url.replace(";base64", ";name=shot.png;base64")}},
                 ],
             }]
             blocks1 = client._upload_referenced_files(messages, assistant_id="asst-1")
@@ -113,6 +115,7 @@ class AttachmentUploadTests(unittest.TestCase):
         self.assertEqual(blocks1, blocks2)
         self.assertEqual(len(blocks1), 1)
         self.assertEqual(blocks1[0]["type"], "image")
+        self.assertEqual(len(blocks1[0]["image"]), 1)
         img = blocks1[0]["image"][0]
         self.assertEqual(img["file_id"], "fid-123")
         self.assertEqual(img["file_url"], "https://chatglm.cn/file/pic.png")

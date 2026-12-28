@@ -25,14 +25,17 @@ from typing import Callable
 
 from ..config import AppConfig
 from ..logging_utils import debug_dump
+from ..utils.tool_protocol import NATIVE_IMAGE_TOOL_NAMES
 from .glm_auth import GLMAccessTokenManager, build_sign
 from .translator import (
     BLOCKED_NATIVE_TOOL_NAMES,
     GLMEventAccumulator,
     SERVER_SIDE_TOOL_NAMES,
+    codex_image_paths,
     convert_messages,
     extract_recent_user_url,
     filter_tools,
+    parse_tool_choice_policy,
     resolve_chat_mode,
     resolve_networking,
     resolve_request_web_meta,
@@ -56,6 +59,15 @@ STREAM_REASONING_HOLD_MAX_CHARS = int(os.environ.get("GLM_STREAM_REASONING_HOLD_
 
 def _native_tool_spin_threshold() -> int:
     return max(1, int(os.environ.get("GLM_NATIVE_TOOL_SPIN_THRESHOLD", str(NATIVE_TOOL_SPIN_THRESHOLD))))
+
+
+def _is_inline_image(part: object) -> bool:
+    if not isinstance(part, dict) or part.get("type") != "image_url":
+        return False
+    image = part.get("image_url")
+    return isinstance(image, dict) and str(image.get("url", "")).startswith("data:image/")
+
+
 IMAGE_SIZE_TO_ASPECT_RATIO = {
     "1024x1024": "1:1",
     "1024x1536": "2:3",
@@ -172,7 +184,13 @@ class GLMWebClient:
                     blocked_names.append(tool_name)
             if blocked_names:
                 self.logger.info("已过滤不受支持的工具: %s", ", ".join(blocked_names))
-        return filtered_tools, {tool["function"]["name"] for tool in filtered_tools} if filtered_tools else None # type: ignore[index]
+        names = {tool["function"]["name"] for tool in filtered_tools or []}  # type: ignore[index]
+        policy = parse_tool_choice_policy(openai_payload.get("tool_choice"), names)
+        if policy["mode"] == "none":
+            return None, set()
+        if policy["mode"] == "specific":
+            names.intersection_update({str(policy["tool_name"])})
+        return filtered_tools, names if raw_tools else None
 
     def chat_completion(self, payload: dict[str, object]) -> tuple[dict[str, object], str | None]:
         # Same-account retry for transient native-tool loops / empty turns before
@@ -180,6 +198,7 @@ class GLMWebClient:
         # Native-tool spin is retried at most once with an explicit corrective
         # instruction (repeating the identical prompt 3x deterministically loops).
         max_attempts = max(1, int(os.environ.get("GLM_CHAT_SAME_ACCOUNT_RETRIES", "2")))
+        spin_retries_left = max(0, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "1")))
         last_exc: UpstreamAPIError | None = None
         attempt_payload = payload
         for attempt in range(max_attempts):
@@ -190,9 +209,11 @@ class GLMWebClient:
                     raise
                 last_exc = exc
                 is_spin = isinstance(exc, NativeToolSpinError)
-                if is_spin and attempt + 1 >= max(1, int(os.environ.get("GLM_NATIVE_SPIN_RETRIES", "1"))) + 1:
+                if attempt + 1 >= max_attempts or (is_spin and spin_retries_left <= 0):
                     break
-                attempt_payload = self._payload_with_retry_hint(attempt_payload, is_spin, str(exc))
+                if is_spin:
+                    spin_retries_left -= 1
+                attempt_payload = self._payload_with_retry_hint(attempt_payload, exc)
                 self.logger.warning(
                     "非流式上游未产出有效内容，准备重试 attempt=%s/%s error=%s",
                     attempt + 1,
@@ -203,27 +224,27 @@ class GLMWebClient:
         raise last_exc
 
     @staticmethod
-    def _payload_with_retry_hint(payload: dict[str, object], is_spin: bool, reason: str) -> dict[str, object]:
-        """Return a copy of payload with a corrective final user message so the
-        next attempt is NOT identical to the one that just looped on native tools."""
+    def _payload_with_retry_hint(payload: dict[str, object], exc: UpstreamAPIError) -> dict[str, object]:
+        """Keep the last real user turn intact, including attachment error handling."""
         cloned = dict(payload)
         messages = [dict(m) for m in list(payload.get("messages", [])) if isinstance(m, dict)]  # type: ignore[union-attr]
-        if is_spin:
+        if isinstance(exc, NativeToolSpinError):
             hint = (
-                "[Proxy correction] Your previous attempt was aborted because it invoked internal built-in tools "
-                f"({reason}) instead of the declared client tools. Those internal tools (open_url, browser, web_search, "
-                "edit_image, generate_image) are DISABLED and cannot perform this task. "
-                "Any attached image is a read-only screenshot to inspect via shell/code tools, NOT an image to edit. "
-                "Immediately output ONE DSML tool call for a declared client tool in plain assistant text, for example "
-                '<|DSML|tool_calls>\n  <|DSML|invoke name="exec_command">\n    <|DSML|parameter name="cmd"><![CDATA[codeproxy visual inspect /path/to/image.png]]></|DSML|parameter>\n  </|DSML|invoke>\n</|DSML|tool_calls>\n'
-                "Use the real command you need instead of the example."
+                "[Proxy correction] Continue the user's task using only the declared client tools. "
+                "Emit the required DSML block directly in visible assistant text."
             )
+            if NATIVE_IMAGE_TOOL_NAMES.intersection(exc.payload.get("native_tool_names", [])):
+                cloned["_glm_image_fallback"] = True
+                hint += (
+                    " No image pixels are attached to this retry. Use the text and available client tools. "
+                    "Do not claim to have seen the image. Ask for missing details if necessary."
+                )
         else:
             hint = (
                 "[Proxy correction] Your previous attempt produced no visible answer or tool call. "
                 "Respond immediately in the visible reply with a concrete DSML tool call (preferred) or a concise answer."
             )
-        messages.append({"role": "user", "content": hint})
+        messages.append({"role": "developer", "content": hint})
         cloned["messages"] = messages
         return cloned
 
@@ -329,7 +350,7 @@ class GLMWebClient:
             except UpstreamAPIError as exc:
                 last_exc = exc
                 is_spin = isinstance(exc, NativeToolSpinError)
-                if is_spin and spin_retries_left <= 0:
+                if round_idx + 1 >= max_pre_read_rounds or (is_spin and spin_retries_left <= 0):
                     try:
                         iterator.close()
                     except Exception:
@@ -337,7 +358,7 @@ class GLMWebClient:
                     break
                 if is_spin:
                     spin_retries_left -= 1
-                attempt_payload = self._payload_with_retry_hint(attempt_payload, is_spin, str(exc))
+                attempt_payload = self._payload_with_retry_hint(attempt_payload, exc)
                 self.logger.warning(
                     "流式预读未产出有效内容，准备重试 round=%s/%s error=%s",
                     round_idx + 1,
@@ -488,6 +509,7 @@ class GLMWebClient:
             raise NativeToolSpinError(
                 502,
                 f"上游模型调用内置工具({accumulator.unallowed_native_tool_summary})未调用客户端工具，已自动中止以便重试",
+                payload={"native_tool_names": sorted(accumulator.unallowed_native_tool_names)},
             )
 
     def _raise_for_event_error(self, event: dict[str, object], stream: bool) -> None:
@@ -615,12 +637,83 @@ class GLMWebClient:
                 exc,
             )
 
+    def _prepare_chat_attachments(
+        self,
+        messages: list[dict[str, object]],
+        allowed_tools: set[str] | None,
+        image_fallback: bool,
+        assistant_id: str,
+        preferred_account_index: int | None,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        """Use the same selection for the transcript and the web attachment blocks."""
+        local_tools = (allowed_tools or set()) & {"exec_command", "view_image"}
+        last_user = max((i for i, msg in enumerate(messages) if msg.get("role") == "user"), default=-1)
+        last_assistant = max((i for i, msg in enumerate(messages) if msg.get("role") == "assistant"), default=-1)
+        tool_results: list[str] = []
+        current = history = local = 0
+        for i, msg in enumerate(messages):
+            role = msg.get("role")
+            if role not in ("user", "tool"):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            remaining = [p for p in content if not (isinstance(p, dict) and p.get("type") == "image_url")]
+            count = len(content) - len(remaining)
+            if not count:
+                continue
+            if role == "tool":
+                # Only a fresh view_image result may supply pixels. Do not fetch
+                # URLs supplied by tool output or replay previous tool screenshots.
+                if (
+                    i > max(last_user, last_assistant)
+                    and msg.get("name") == "view_image"
+                    and "view_image" in local_tools
+                    and not image_fallback
+                ):
+                    inline = [p for p in content if _is_inline_image(p)]
+                    tool_results.extend(p["image_url"]["url"] for p in inline)
+                    remaining.extend(inline)
+            elif i == last_user:
+                current = count
+                # Mixed local/remote input is ambiguous: keep all images in that case.
+                if local_tools and len(codex_image_paths(content)) == count:
+                    local = count
+                    remaining.append({
+                        "type": "text",
+                        "text": "[原图在客户端，按客户端视觉流程通过已声明工具只读查看；界面改动请修改项目代码。]",
+                    })
+                elif not image_fallback:
+                    continue
+            else:
+                history += count
+                if not local_tools and not image_fallback:
+                    continue
+            messages[i] = {**msg, "content": remaining}
+
+        refs = self._upload_referenced_files(messages, assistant_id, preferred_account_index, tool_results)
+        tool_images = len(tool_results)
+        if current or history or tool_images or refs:
+            counts = {key: len(items) for block in refs for key, items in block.items() if isinstance(items, list)}
+            self.logger.info(
+                "附件路由 本轮图片=%s 历史图片=%s 本地引用=%s 转发图片=%s 转发文件=%s 绘图纠偏=%s 工具图片=%s",
+                current, history, local, counts.get("image", 0), counts.get("file", 0), image_fallback, tool_images,
+            )
+        return messages, refs
+
     def _open_chat_stream(self, openai_payload: dict[str, object], preferred_account_index: int | None = None):
         requested_model = str(openai_payload.get("model", "glm-4"))
         upstream_model, assistant_id = resolve_upstream_model(requested_model, self.config)
-        filtered_tools, _ = self._resolve_tools(openai_payload)
+        filtered_tools, allowed_tools = self._resolve_tools(openai_payload)
+        messages, refs = self._prepare_chat_attachments(
+            list(openai_payload.get("messages", [])),  # type: ignore[arg-type]
+            allowed_tools,
+            bool(openai_payload.get("_glm_image_fallback")),
+            assistant_id,
+            preferred_account_index,
+        )
         converted_messages = convert_messages(
-            messages=list(openai_payload.get("messages", [])), # type: ignore
+            messages=messages,
             tools=filtered_tools,
             blocked_tool_names={name.strip() for name in self.config.blocked_tool_names if name.strip()},
             tool_choice=openai_payload.get("tool_choice"),
@@ -628,11 +721,6 @@ class GLMWebClient:
         )
         debug_dump(self.logger, self.config.debug_dump_all, "OpenAI 原始 chat 请求 payload", openai_payload)
         debug_dump(self.logger, self.config.debug_dump_all, "转换后的 GLM messages", converted_messages)
-        refs = self._upload_referenced_files(
-            list(openai_payload.get("messages", [])),  # type: ignore[arg-type]
-            assistant_id=assistant_id,
-            preferred_account_index=preferred_account_index,
-        )
         if refs:
             # Official frontend order: text block first, then image/file blocks.
             converted_messages[0]["content"] = list(converted_messages[0]["content"]) + refs # type: ignore
@@ -1067,6 +1155,7 @@ class GLMWebClient:
         messages: list[dict[str, object]],
         assistant_id: str | None = None,
         preferred_account_index: int | None = None,
+        tool_images: list[str] | None = None,
     ) -> list[dict[str, object]]:
         last_user_index = -1
         for idx, message in enumerate(messages):
@@ -1075,8 +1164,6 @@ class GLMWebClient:
 
         pending: list[tuple[str, bool, bool]] = []
         for msg_idx, message in enumerate(messages):
-            # Only send attachments that belong to user messages; assistant/tool
-            # history items are represented as text placeholders.
             if str(message.get("role", "")).strip() != "user":
                 continue
             content = message.get("content")
@@ -1097,16 +1184,17 @@ class GLMWebClient:
                     if isinstance(url, str) and url:
                         pending.append((url, False, msg_idx == last_user_index))
 
+        pending.extend((url, True, True) for url in tool_images or [])
         if not pending:
             return []
 
         metas: list[dict[str, object]] = []
-        seen_keys: set[str] = set()
+        seen_keys: set[tuple[bool, str]] = set()
+        seen_file_ids: set[tuple[bool, str]] = set()
         for url, is_image, is_latest_user in pending:
-            dedup_key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+            dedup_key = (is_image, url)
             if dedup_key in seen_keys:
                 continue
-            seen_keys.add(dedup_key)
             try:
                 meta = self._upload_file_reference(
                     url,
@@ -1115,6 +1203,12 @@ class GLMWebClient:
                     preferred_account_index=preferred_account_index,
                 )
                 if meta:
+                    seen_keys.add(dedup_key)
+                    # Different data URLs can hit the same content-hash cache entry.
+                    file_key = (is_image, str(meta["file_id"]))
+                    if file_key in seen_file_ids:
+                        continue
+                    seen_file_ids.add(file_key)
                     metas.append(meta)
             except UpstreamAPIError as exc:
                 if is_latest_user:
@@ -1159,7 +1253,6 @@ class GLMWebClient:
                     "height": 0,
                 })
 
-        self.logger.info("上传附件完成 图片=%s 文件=%s", len(images), len(files))
         blocks: list[dict[str, object]] = []
         if images:
             blocks.append({"type": "image", "image": images})

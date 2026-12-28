@@ -4,7 +4,9 @@ import json
 import re
 
 
+NATIVE_IMAGE_TOOL_NAMES = {"edit_image", "generate_image", "cogview", "image_gen"}
 BLOCKED_NATIVE_TOOL_NAMES = {
+    *NATIVE_IMAGE_TOOL_NAMES,
     "open",
     "open_url",
     "open_ul",
@@ -15,10 +17,6 @@ BLOCKED_NATIVE_TOOL_NAMES = {
     "web_search",
     "browse",
     "open_link",
-    "edit_image",
-    "generate_image",
-    "cogview",
-    "image_gen",
 }
 SERVER_SIDE_TOOL_NAMES: set[str] = set()
 
@@ -177,8 +175,7 @@ def build_tool_call_instructions(
             "",
             "Rules:",
             "- Do not invent tool names outside the declared list.",
-            "- Platform built-in tools (edit_image, generate_image, cogview, open_url, browser, web_search) are DISABLED and unreachable. Never call them even if the platform exposes them.",
-            "- Attached images are reference screenshots/photos to READ, never images to edit or regenerate. UI instructions like 'hide', 'show', 'select', '隐藏', '选中' refer to changing project code, NOT editing image pixels.",
+            "- Use only the declared client tools, not platform built-ins.",
             "- To fetch a URL or search the web, pass the URL or query as a parameter of a declared shell/file/code tool (for example via curl or python) only if such a tool is declared; otherwise state briefly that the capability is unavailable.",
             "- If you decide to call a tool, emit the call directly instead of describing what you will try.",
             "- Never output tool-call display text such as `⚙ tool_name [...]`; output only the executable DSML block.",
@@ -234,10 +231,6 @@ def build_tool_call_reminder(
         lines.append(f"Emit a DSML tool call to `{specific_name}` in this response.")
     else:
         lines.append("Do not write a text plan or commentary about calling tools; emit the DSML block directly.")
-    lines.append(
-        "NEVER invoke built-in edit_image / generate_image / cogview / open_url / web_search. "
-        "Attached images are read-only reference material; act through the declared client tools above."
-    )
     return "\n".join(lines)
 
 

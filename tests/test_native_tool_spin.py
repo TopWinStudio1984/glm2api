@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from glmstudio.glmcompat.services.glm_client import (
+    ConcurrentRequestQueue,
     GLMWebClient,
     NativeToolSpinError,
     UpstreamAPIError,
@@ -17,6 +19,7 @@ from glmstudio.glmcompat.services.translator import (
     convert_messages,
     extract_text_content,
     resolve_request_web_meta,
+    serialize_tool_call_block,
 )
 
 TOOLS = [
@@ -144,7 +147,7 @@ class WebMetaAndHistoryTests(unittest.TestCase):
         self.assertIn("查看项目目录", prompt)
 
 
-class SpinAndStreamRetryTests(unittest.TestCase):
+class WebClientTestCase(unittest.TestCase):
     def _client(self) -> GLMWebClient:
         client = object.__new__(GLMWebClient)
         import logging
@@ -159,6 +162,8 @@ class SpinAndStreamRetryTests(unittest.TestCase):
         client.delete_conversation = lambda *a, **k: None  # type: ignore[attr-defined]
         return client
 
+
+class SpinAndStreamRetryTests(WebClientTestCase):
     def test_native_spin_aborts_with_502(self):
         client = self._client()
         client._resolve_tools = lambda payload: (TOOLS, {"exec_command"})  # type: ignore[attr-defined]
@@ -249,7 +254,146 @@ class SpinAndStreamRetryTests(unittest.TestCase):
         self.assertEqual(calls["n"], 2)
 
 
+class ImageRoutingReplayTests(WebClientTestCase):
+    def setUp(self):
+        client = self._client()
+        client.config.model_aliases = {}
+        client.config.glm_assistant_id = "test-assistant"
+        client.config.glm_busy_max_retries = 0
+        client.config.chat_stream_url = "https://example.invalid/chat"
+        client.config.request_timeout = 5
+        client.auth = MagicMock()
+        client.auth.get_account_count.return_value = 1
+        client.auth.is_guest_account.return_value = False
+        client.auth.get_browser_headers.return_value = {}
+        client.request_queue = ConcurrentRequestQueue(client.logger, 5, 1)
+        self.client = client
+        self.payload = {
+            "model": "glm-5.4", "tools": TOOLS,
+            "messages": [
+                {"role": "user", "content": [self.image("old")]},
+                {"role": "assistant", "content": "收到"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "修改界面代码"}, self.image("new"),
+                    {"type": "file", "file_url": {"url": "doc"}},
+                ]},
+            ],
+        }
 
+    @staticmethod
+    def image(name):
+        return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + name}}
+
+    def replay(self, spin=None, stream=True):
+        def upload(url, is_image, **kwargs):
+            name = url.split(",")[-1]
+            return {"is_image": is_image, "file_id": name, "file_url": f"https://example.invalid/{name}"}
+
+        events = [_native_tool_event(spin, "n1")] if spin else []
+        answer = serialize_tool_call_block("exec_command", {"cmd": "pwd"}) if spin else "收到"
+        events.append(_text_event(answer, status="finish"))
+        responses = []
+        for event in events:
+            response = io.BytesIO(f"data: {json.dumps(event)}\n\n".encode())
+            response.headers = {}
+            responses.append(response)
+        original = json.dumps(self.payload)
+        with patch.object(self.client, "_upload_file_reference", side_effect=upload) as uploads, \
+                patch("urllib.request.urlopen", side_effect=responses) as send, \
+                self.assertLogs(self.client.logger, "INFO") as logs:
+            if stream:
+                result = b"".join(self.client.stream_chat_completion(self.payload)).decode()
+            else:
+                result = json.dumps(self.client.chat_completion(self.payload)[0])
+        self.assertEqual(original, json.dumps(self.payload))
+        self.assertEqual(len(events), send.call_count)
+        if spin:
+            self.assertIn("tool_calls", result)
+            self.assertIn("exec_command", result)
+            self.assertIn("pwd", result)
+        self.uploads = [call.args[0] for call in uploads.call_args_list]
+        self.logs = "\n".join(logs.output)
+        self.assertNotIn("base64", self.logs)
+        bodies = [json.loads(call.args[0].data) for call in send.call_args_list]
+        self.assertNotIn("base64", json.dumps(bodies))
+        return [{part["type"]: part[part["type"]] for part in body["messages"][0]["content"]} for body in bodies]
+
+    def test_edit_image_retry_drops_pixels_but_preserves_text_and_files(self):
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                first, retry = self.replay("edit_image", stream)
+                self.assertEqual([i["file_id"] for i in first["image"]], ["new"])
+                self.assertIn("本轮图片=1 历史图片=1 本地引用=0 转发图片=1", self.logs)
+                self.assertIn("转发图片=0 转发文件=1 绘图纠偏=True", self.logs)
+                self.assertEqual(self.uploads, ["data:image/png;base64,new", "doc", "doc"])
+                self.assertNotIn("image", retry)
+                self.assertEqual(retry["file"], [{**first["file"][0], "order": 0}])
+                self.assertIn("修改界面代码", retry["text"])
+                self.assertIn("No image pixels", retry["text"])
+                for token in ("[图片]", "edit_image", "/path/to/image.png", "IMAGE INPUT SAFETY RULE"):
+                    self.assertNotIn(token, retry["text"])
+
+    def test_browser_retry_keeps_both_current_images(self):
+        self.payload["messages"][-1]["content"].append(self.image("second"))
+        first, retry = self.replay("open_url")
+        self.assertEqual([i["file_id"] for i in first["image"]], ["new", "second"])
+        self.assertEqual(first["image"], retry["image"])
+
+    def test_view_image_result_forwarded_once_without_base64_text(self):
+        self.payload = responses_to_openai({
+            "model": "glm-5.4",
+            "tools": [{"type": "function", "name": name} for name in ("exec_command", "view_image")],
+            "input": [
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": '<image path="/tmp/shot.png">分析布局'},
+                    {"type": "input_image", "image_url": "data:image/png;base64,original"},
+                ]},
+                {"type": "function_call", "name": "view_image", "call_id": "c1", "arguments": {}},
+                {"type": "function_call_output", "call_id": "c1", "output": [
+                    {"type": "input_text", "text": "局部截图"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,crop"},
+                    {"type": "input_image", "image_url": "https://example.invalid/untrusted"},
+                ]},
+            ],
+        })
+        first, retry = self.replay("image_gen")
+        self.assertEqual(self.uploads, ["data:image/png;base64,crop"])
+        self.assertEqual(first["image"][0]["file_id"], "crop")
+        self.assertIn("工具图片=1", self.logs)
+        self.assertNotIn("image", retry)
+        self.assertIn("局部截图", retry["text"])
+        self.payload["messages"].append({"role": "assistant", "content": "已处理"})
+        followup, = self.replay()
+        self.assertNotIn("image", followup)
+
+    def test_specific_tool_does_not_assume_local_access(self):
+        self.payload["messages"][-1]["content"][0]["text"] += '<image path="/tmp/shot.png">'
+        self.payload["tools"] = TOOLS + [{"type": "function", "function": {"name": "lookup"}}]
+        for choice in ({"function": {"name": "lookup"}}, {"name": "lookup"}):
+            self.payload["tool_choice"] = {"type": "function", **choice}
+            body, = self.replay()
+            self.assertEqual(body["image"][-1]["file_id"], "new")
+
+    def test_codex_path_only_when_local_tool_is_available(self):
+        parts = self.payload["messages"][-1]["content"]
+        parts[0]["text"] += '<image name=[Image #1] path="/tmp/shot.png">'
+        body, = self.replay()
+        self.assertNotIn("image", body)
+        self.assertEqual(self.uploads, ["doc"])
+        self.assertIn("/tmp/shot.png", body["text"])
+        self.assertNotIn("/tmp/shot.png", self.logs)
+        self.assertIn("本地引用=1 转发图片=0", self.logs)
+
+        parts.append(self.image("other"))
+        mixed, = self.replay()
+        self.assertEqual(len(mixed["image"]), 2)
+        parts.pop()
+        self.payload["tool_choice"] = "none"
+        disabled, = self.replay()
+        self.assertEqual([i["file_id"] for i in disabled["image"]], ["old", "new"])
+        del self.payload["tool_choice"], self.payload["tools"]
+        plain, = self.replay()
+        self.assertEqual(plain["image"], disabled["image"])
 
 
 class WebSearchDeclarationAndImageTagTests(unittest.TestCase):
@@ -275,7 +419,8 @@ class WebSearchDeclarationAndImageTagTests(unittest.TestCase):
         self.assertNotIn("path=", text)
         self.assertIn("这张图里是什么？", text)
         self.assertIn("/tmp/shot.png", text)
-        self.assertIn("exec_command", text)
+        self.assertIn("只读", text)
+        self.assertNotIn("exec_command", text)
 
     def test_image_with_tools_adds_anti_edit_image_guard(self):
         msgs = [
@@ -289,8 +434,9 @@ class WebSearchDeclarationAndImageTagTests(unittest.TestCase):
         ]
         prompt = convert_messages(msgs, TOOLS)[0]["content"][0]["text"]  # type: ignore[index]
         self.assertIn("IMAGE INPUT SAFETY RULE", prompt)
-        self.assertIn("edit_image", prompt)
-        self.assertIn("codeproxy visual inspect", prompt)
+        self.assertIn("READ-ONLY", prompt)
+        self.assertNotIn("edit_image", prompt)
+        self.assertNotIn("<local_image_path>", prompt)
 
         text_only = convert_messages([{"role": "user", "content": "查看目录"}], TOOLS)[0]["content"][0]["text"]  # type: ignore[index]
         self.assertNotIn("IMAGE INPUT SAFETY RULE", text_only)

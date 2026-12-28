@@ -107,10 +107,20 @@ def responses_to_openai(payload: dict[str, object]) -> dict[str, object]:
                                 break
                         if tool_name:
                             break
+                output = item.get("output", "")
+                # Keep multimodal tool output structured; str(list) would put
+                # the entire image data URL in the model's text transcript.
+                if isinstance(output, list) and any(
+                    isinstance(part, dict) and part.get("type") in ("input_image", "image_url")
+                    for part in output
+                ):
+                    output = _response_content_to_openai(output) or ""
+                else:
+                    output = str(output)
                 msg: dict[str, object] = {
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": str(item.get("output", "")),
+                    "content": output,
                 }
                 if tool_name:
                     msg["name"] = tool_name

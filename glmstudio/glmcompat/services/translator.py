@@ -35,21 +35,35 @@ CODEX_IMAGE_PATH_PATTERN = re.compile(r"\bpath\s*=\s*[\"']([^\"'\r\n]+)[\"']", r
 POWERSHELL_CMDLET_PATTERN = re.compile(r"^[A-Z][A-Za-z]+-[A-Z][A-Za-z]+$")
 POWERSHELL_ALIASES = {"cat", "cd", "copy", "del", "dir", "echo", "erase", "ls", "md", "move", "pwd", "rd", "ren", "rm", "sc", "type"}
 
-def _replace_codex_image_open_tag(match: re.Match[str]) -> str:
-    path_match = CODEX_IMAGE_PATH_PATTERN.search(match.group(0))
-    if not path_match:
-        return ""
-    local_path = path_match.group(1).strip()
-    return f"[本地原图路径（仅供 exec_command 调用 codeproxy visual inspect 读取，禁止 open_url）: {local_path}] " if local_path else ""
 
+def _codex_image_path(match: re.Match[str]) -> str:
+    path_match = CODEX_IMAGE_PATH_PATTERN.search(match.group(0))
+    if not path_match or match.group().startswith("</"):
+        return ""
+    path = path_match.group(1).strip()
+    return path if re.match(r"^(?:/(?!/)|[a-zA-Z]:[\\/])", path) else ""
+
+
+def _replace_codex_image_open_tag(match: re.Match[str]) -> str:
+    local_path = _codex_image_path(match)
+    return f"[客户端本地原图路径（只读）: {local_path}] " if local_path else ""
+
+
+def codex_image_paths(content: list[object]) -> set[str]:
+    """Only use explicit local paths from this message's image tags, never URLs or history."""
+    paths = set()
+    for part in content:
+        if not isinstance(part, dict) or part.get("type") != "text":
+            continue
+        for tag in CODEX_IMAGE_TAG_PATTERN.finditer(str(part.get("text", ""))):
+            if path := _codex_image_path(tag):
+                paths.add(path)
+    return paths
 
 
 def extract_text_content(content: object) -> str:
     if isinstance(content, str):
-        return CODEX_IMAGE_TAG_PATTERN.sub(
-            lambda m: _replace_codex_image_open_tag(m) if not m.group(0).lstrip().startswith("</") else "",
-            content,
-        )
+        return CODEX_IMAGE_TAG_PATTERN.sub(_replace_codex_image_open_tag, content)
     if isinstance(content, dict):
         return json.dumps(content, ensure_ascii=False, separators=(",", ":"))
     if not isinstance(content, list):
@@ -61,12 +75,7 @@ def extract_text_content(content: object) -> str:
             continue
         item_type = item.get("type")
         if item_type == "text":
-            text_parts.append(
-                CODEX_IMAGE_TAG_PATTERN.sub(
-                    lambda m: _replace_codex_image_open_tag(m) if not m.group(0).lstrip().startswith("</") else "",
-                    str(item.get("text", "")),
-                )
-            )
+            text_parts.append(CODEX_IMAGE_TAG_PATTERN.sub(_replace_codex_image_open_tag, str(item.get("text", ""))))
         elif item_type == "image_url":
             # Never inline data:image/...;base64,... into prompt text (bloats tokens & logs).
             text_parts.append("[图片]")
@@ -215,7 +224,7 @@ def parse_tool_choice_policy(tool_choice: object, available_tool_names: set[str]
     if choice_type == "function":
         function = tool_choice.get("function", {})
         if isinstance(function, dict):
-            tool_name = str(function.get("name", "")).strip()
+            tool_name = str(function.get("name") or tool_choice.get("name") or "").strip()
             if tool_name and (not available or tool_name in available):
                 return {"mode": "specific", "tool_name": tool_name}
         return {"mode": "auto", "tool_name": None}
@@ -578,10 +587,7 @@ def convert_messages(
                 f"{prompt}\n\n"
                 "# IMAGE INPUT SAFETY RULE\n"
                 "The attached image(s) are READ-ONLY reference screenshots for analysis. "
-                "NEVER call `edit_image`, `generate_image`, `cogview`, or any image generation/editing tool. "
-                "User words like 隐藏/显示/选中/默认/open/hide/select describe changes to make in the SOFTWARE PROJECT CODE, "
-                "NOT edits to the screenshot pixels. To inspect the screenshot itself, run a shell command such as "
-                "`codeproxy visual inspect <local_image_path>` through a declared client tool (e.g. `exec_command`) via DSML."
+                "For UI changes, modify project code using declared client tools. Never change the reference pixels."
             )
         reminder = build_tool_call_reminder(
             sorted(available_tool_names),
@@ -706,8 +712,7 @@ class GLMEventAccumulator:
     _server_side_tool_calls: list[dict[str, object]] = field(default_factory=list)
     _server_side_tool_call_ids: set[str] = field(default_factory=set)
     _server_side_tool_calls_emitted: int = 0
-    _unallowed_native_tool_keys: set[str] = field(default_factory=set)
-    _unallowed_native_tool_desc: dict[str, str] = field(default_factory=dict)
+    _unallowed_native_tools: dict[str, str] = field(default_factory=dict)
     _pending_prose_prefix: str = ""
 
     def __post_init__(self) -> None:
@@ -715,13 +720,17 @@ class GLMEventAccumulator:
 
     @property
     def unallowed_native_tool_count(self) -> int:
-        return len(self._unallowed_native_tool_keys)
+        return len(self._unallowed_native_tools)
+
+    @property
+    def unallowed_native_tool_names(self) -> set[str]:
+        return set(self._unallowed_native_tools.values())
 
     @property
     def unallowed_native_tool_summary(self) -> str:
         from collections import Counter
 
-        names = Counter(desc.split("(", 1)[0] for desc in self._unallowed_native_tool_desc.values())
+        names = Counter(self._unallowed_native_tools.values())
         return ", ".join(f"{name}x{count}" if count > 1 else name for name, count in names.items()) or "unknown"
 
     def has_native_tool_spin(self, threshold: int = 2) -> bool:
@@ -731,7 +740,7 @@ class GLMEventAccumulator:
             return False
         if self.emitted_visible_content or self._server_side_tool_calls or self.tool_parser.tool_calls:
             return False
-        return len(self._unallowed_native_tool_keys) >= threshold
+        return self.unallowed_native_tool_count >= threshold
 
     def has_client_output(self) -> bool:
         return bool(
@@ -792,9 +801,7 @@ class GLMEventAccumulator:
                             # not forwarded to the client, but tracked so we can abort native tool loops.
                             if tool_name and tool_name != "finish":
                                 key = tool_id or f"{logic_id if isinstance(part, dict) else ''}:{content_idx}:{tool_name}"
-                                self._unallowed_native_tool_keys.add(key)
-                                arg_text = arguments if isinstance(arguments, str) else safe_json_dumps(arguments)
-                                self._unallowed_native_tool_desc[key] = f"{tool_name}({arg_text[:120]})"
+                                self._unallowed_native_tools[key] = tool_name
 
         text_delta, reasoning_delta = self._compute_deltas()
         self.last_full_text = self._cached_full_text
