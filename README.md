@@ -79,6 +79,14 @@ docker compose logs -f
 
 其余调度参数（策略、并发、自动禁用阈值、官方模型清单等）在管理面板「系统设置」里改，实时生效。
 
+## 流式输出与工具调用稳定性（glm-5.4 / glm-5.3 / glm-5.3-flash）
+
+- 已适配 chatglm 网页端「增量块 + finish 全量快照」的事件格式，流式输出与最终非流式结果保持一致（修复旧版按快照长度切片导致前半段正文/思考丢失的问题）。
+- 上游 SSE 读取改为后台线程 + 队列轮询发送 keepalive，长思考（>30s）不会因 socket 超时后 `cannot read from timed out object` 断流。
+- 带 `tools` 时普通正文实时下发；兼容 `<DSML|...>`、重复/交错 `<|DSML|` 标签等模型偶发畸形 DSML，并阻止上游原生 `finish` / 浏览器工具污染工具调用。
+- 若上游只输出思考内容、无正文且无工具调用（或流中途 EOF 未产出结果），网关会返回 `upstream_error` 让上层客户端重试，而不是发送空 `stop` 使 Codex 提前结束回合。
+- 运行回归测试：`python3 -m unittest discover -s tests`
+
 ## 项目结构
 
 ```

@@ -4,7 +4,6 @@ import json
 import logging
 import re
 import time
-from bisect import insort
 from dataclasses import dataclass, field
 from logging import Logger
 
@@ -500,10 +499,9 @@ class GLMEventAccumulator:
     ordered_logic_ids: list[str] = field(default_factory=list)
     last_full_text: str = ""
     last_full_reasoning: str = ""
-    _part_text_sent: dict[str, int] = field(default_factory=dict)
-    _part_reasoning_sent: dict[str, int] = field(default_factory=dict)
-    _known_logic_ids_for_text: list[str] = field(default_factory=list)
-    _known_logic_ids_for_reasoning: list[str] = field(default_factory=list)
+    _emitted_part_texts: dict[str, str] = field(default_factory=dict)
+    _emitted_part_reasonings: dict[str, str] = field(default_factory=dict)
+    emitted_visible_content: bool = False
     tool_parser: StreamingToolParser = field(default_factory=StreamingToolParser)
     emitted_role: bool = False
     _render_cache_dirty: bool = True
@@ -511,10 +509,10 @@ class GLMEventAccumulator:
     _cached_full_reasoning: str = ""
     _cached_part_texts: dict[str, str] = field(default_factory=dict)
     _cached_part_reasonings: dict[str, str] = field(default_factory=dict)
+    _merged_content_by_logic_id: dict[str, list[dict[str, object]]] = field(default_factory=dict)
     _server_side_tool_calls: list[dict[str, object]] = field(default_factory=list)
     _server_side_tool_call_ids: set[str] = field(default_factory=set)
     _server_side_tool_calls_emitted: int = 0
-    _deferred_visible_text: str = ""
 
     def __post_init__(self) -> None:
         self.tool_parser.allowed_tool_names = self.allowed_tool_names
@@ -528,8 +526,13 @@ class GLMEventAccumulator:
             if isinstance(part, dict) and part.get("logic_id"):
                 logic_id = str(part["logic_id"])
                 if logic_id not in self.parts_by_logic_id:
-                    insort(self.ordered_logic_ids, logic_id)
+                    self.ordered_logic_ids.append(logic_id)
                 self.parts_by_logic_id[logic_id] = part
+                self._merge_part_content(
+                    logic_id,
+                    part.get("content") if isinstance(part.get("content"), list) else [],
+                    is_finish=part.get("status") == "finish" or payload.get("status") in ("finish", "intervene"),
+                )
                 self._render_cache_dirty = True
             # Extract server-side native tool_calls from content items
             if isinstance(part, dict) and isinstance(part.get("content"), list):
@@ -540,6 +543,8 @@ class GLMEventAccumulator:
                             tool_name = str(tool_calls_data.get("name", "")).strip()
                             tool_id = str(tool_calls_data.get("id", "")).strip()
                             arguments = tool_calls_data.get("arguments", "{}")
+                            if tool_name == "finish" and (not tool_id or tool_name in BLOCKED_NATIVE_TOOL_NAMES or tool_name not in (self.allowed_tool_names or set())):
+                                continue
                             if self.allowed_tool_names is not None and tool_name not in self.allowed_tool_names:
                                 continue
                             if tool_name and tool_id and tool_id not in self._server_side_tool_call_ids:
@@ -585,26 +590,24 @@ class GLMEventAccumulator:
 
         visible_text_delta = self.tool_parser.consume(text_delta)
         if visible_text_delta:
-            if self.allowed_tool_names is not None:
-                self._deferred_visible_text += visible_text_delta
-            else:
-                delta_payload: dict[str, object] = {"content": visible_text_delta}
-                if not self.emitted_role:
-                    delta_payload = {"role": "assistant", "content": visible_text_delta}
-                    self.emitted_role = True
-                chunks.append(
-                    self._chunk_json(
-                        {
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": delta_payload,
-                                    "finish_reason": None,
-                                }
-                            ]
-                        }
-                    )
+            self.emitted_visible_content = True
+            delta_payload: dict[str, object] = {"content": visible_text_delta}
+            if not self.emitted_role:
+                delta_payload = {"role": "assistant", "content": visible_text_delta}
+                self.emitted_role = True
+            chunks.append(
+                self._chunk_json(
+                    {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": delta_payload,
+                                "finish_reason": None,
+                            }
+                        ]
+                    }
                 )
+            )
 
         # Emit newly collected server-side tool calls as streaming delta chunks.
         # GLM may return many tool_calls content items during reasoning (e.g. 51),
@@ -654,7 +657,12 @@ class GLMEventAccumulator:
         debug_dump(self.logger or logging.getLogger("glm2api.null"), self.debug_enabled, "GLM SSE 生成增量块", chunks)
         return chunks, str(payload.get("status")) if payload.get("status") is not None else None
 
-    def finalize(self, status: str | None, last_error: dict[str, object] | None = None) -> list[str]:
+    def finalize(
+        self,
+        status: str | None,
+        last_error: dict[str, object] | None = None,
+        incomplete_eof: bool = False,
+    ) -> list[str]:
         tail_text, xml_tool_calls = self.tool_parser.flush()
         xml_tool_calls = sanitize_tool_calls(xml_tool_calls, fallback_url=self.fallback_tool_url)
         if not xml_tool_calls:
@@ -678,8 +686,7 @@ class GLMEventAccumulator:
             )
 
         chunks: list[str] = []
-        final_text = self._deferred_visible_text + tail_text
-        self._deferred_visible_text = ""
+        final_text = tail_text
         if not final_text and not all_tool_calls and self.allowed_tool_names is not None:
             _, attempted_tool_calls = parse_tool_calls_from_text(
                 self._cached_full_text.strip(),
@@ -701,7 +708,8 @@ class GLMEventAccumulator:
                     + ", ".join(f"`{name}`" for name in unavailable_names)
                     + f"，已阻止。本轮只允许这些工具：{allowed_names}。"
                 )
-        if final_text and not all_tool_calls:
+        if final_text:
+            self.emitted_visible_content = True
             delta_payload: dict[str, object] = {"content": final_text}
             if not self.emitted_role:
                 delta_payload = {"role": "assistant", "content": final_text}
@@ -719,6 +727,32 @@ class GLMEventAccumulator:
                     }
                 )
             )
+
+        has_intervene_text = bool(status == "intervene" and last_error and last_error.get("intervene_text"))
+        if not final_text and not all_tool_calls and not has_intervene_text and not self.emitted_visible_content:
+            reason = (
+                "上游连接提前断开且未输出正文或工具调用"
+                if incomplete_eof
+                else "模型本轮仅输出了思考内容，未产出正文或工具调用"
+            )
+            (self.logger or logging.getLogger("glm2api.translator")).warning(
+                "空回复保护触发：返回上游错误以便客户端重试 model=%s reason=%s", self.model, reason
+            )
+            chunks.append(
+                "data: "
+                + safe_json_dumps(
+                    {
+                        "id": self.response_id,
+                        "object": "chat.completion.chunk",
+                        "created": self.created,
+                        "model": self.model,
+                        "error": {"message": reason, "type": "upstream_error", "code": "empty_completion"},
+                    }
+                )
+                + "\n\n"
+            )
+            chunks.append("data: [DONE]\n\n")
+            return chunks
 
         if status == "intervene" and last_error and last_error.get("intervene_text"):
             chunks.append(
@@ -825,9 +859,14 @@ class GLMEventAccumulator:
         final_content = clean_content.strip()
         message: dict[str, object] = {
             "role": "assistant",
-            "content": None if all_tool_calls or not final_content else final_content,
+            "content": final_content or None,
             "reasoning_content": full_reasoning or None,
         }
+        if not final_content and not all_tool_calls and message.get("reasoning_content"):
+            message["content"] = None
+            (self.logger or logging.getLogger("glm2api.translator")).warning(
+                "非流式响应仅有 reasoning、无正文和工具调用 model=%s", self.model
+            )
         if all_tool_calls:
             message["tool_calls"] = [
                 {"id": item["id"], "type": "function", "function": item["function"]}
@@ -875,38 +914,87 @@ class GLMEventAccumulator:
 
     def _compute_deltas(self) -> tuple[str, str]:
         self._render_full_output()
-        text_delta_parts: list[str] = []
-        reasoning_delta_parts: list[str] = []
-
+        text_deltas: list[str] = []
+        reasoning_deltas: list[str] = []
         for logic_id in self.ordered_logic_ids:
-            rendered_text = self._cached_part_texts.get(logic_id, "")
-            rendered_reasoning = self._cached_part_reasonings.get(logic_id, "")
+            text = self._cached_part_texts.get(logic_id, "")
+            reasoning = self._cached_part_reasonings.get(logic_id, "")
+            if text:
+                is_new_part = logic_id not in self._emitted_part_texts
+                delta = self._append_str_delta(self._emitted_part_texts.get(logic_id, ""), text)
+                already_emitted_any = bool(self._emitted_part_texts)
+                self._emitted_part_texts[logic_id] = text
+                if delta:
+                    if is_new_part and (text_deltas or already_emitted_any):
+                        text_deltas.append("\n\n")
+                    text_deltas.append(delta)
+            if reasoning:
+                is_new_part = logic_id not in self._emitted_part_reasonings
+                delta = self._append_str_delta(self._emitted_part_reasonings.get(logic_id, ""), reasoning)
+                already_emitted_any = bool(self._emitted_part_reasonings)
+                self._emitted_part_reasonings[logic_id] = reasoning
+                if delta:
+                    if is_new_part and (reasoning_deltas or already_emitted_any):
+                        reasoning_deltas.append("\n\n")
+                    reasoning_deltas.append(delta)
+        return "".join(text_deltas), "".join(reasoning_deltas)
 
-            if rendered_text:
-                prev_len = self._part_text_sent.get(logic_id, 0)
-                is_new = logic_id not in self._known_logic_ids_for_text
-                if is_new:
-                    self._known_logic_ids_for_text.append(logic_id)
-                    if text_delta_parts or self._part_text_sent:
-                        text_delta_parts.append("\n\n")
-                    text_delta_parts.append(rendered_text)
-                elif len(rendered_text) > prev_len:
-                    text_delta_parts.append(rendered_text[prev_len:])
-                self._part_text_sent[logic_id] = len(rendered_text)
+    @staticmethod
+    def _append_str_delta(previous: str, current: str) -> str:
+        if not current or current == previous:
+            return ""
+        if current.startswith(previous):
+            return current[len(previous):]
+        common = 0
+        limit = min(len(current), len(previous))
+        while common < limit and current[common] == previous[common]:
+            common += 1
+        return current[common:]
 
-            if rendered_reasoning:
-                prev_len = self._part_reasoning_sent.get(logic_id, 0)
-                is_new = logic_id not in self._known_logic_ids_for_reasoning
-                if is_new:
-                    self._known_logic_ids_for_reasoning.append(logic_id)
-                    if reasoning_delta_parts or self._part_reasoning_sent:
-                        reasoning_delta_parts.append("\n\n")
-                    reasoning_delta_parts.append(rendered_reasoning)
-                elif len(rendered_reasoning) > prev_len:
-                    reasoning_delta_parts.append(rendered_reasoning[prev_len:])
-                self._part_reasoning_sent[logic_id] = len(rendered_reasoning)
+    def _merge_part_content(
+        self,
+        logic_id: str,
+        content_items: list[object],
+        *,
+        is_finish: bool,
+    ) -> None:
+        merged = self._merged_content_by_logic_id.setdefault(logic_id, [])
+        for item in content_items:
+            if not isinstance(item, dict):
+                continue
+            item_type = str(item.get("type") or "")
+            if not item_type or item_type == "tool_calls":
+                continue
+            item_finished = is_finish or item.get("status") == "finish"
+            # Snapshot items carry the full text of this logic_id; delta items
+            # carry only the new chunk. Replace on snapshot, append on delta.
+            existing_index = next(
+                (idx for idx, entry in enumerate(merged) if entry.get("type") == item_type),
+                None,
+            )
+            if item_finished:
+                replacement = dict(item)
+                if existing_index is None:
+                    merged.append(replacement)
+                else:
+                    merged[existing_index] = replacement
+                continue
 
-        return "".join(text_delta_parts), "".join(reasoning_delta_parts)
+            if existing_index is None:
+                merged.append(dict(item))
+                continue
+
+            target = merged[existing_index]
+            updated = dict(target)
+            for key in ("text", "think", "code", "content"):
+                if key in item and item.get(key) is not None:
+                    updated[key] = str(target.get(key, "") or "") + str(item.get(key, ""))
+                    break
+            if item_type == "image":
+                old_images = target.get("image") if isinstance(target.get("image"), list) else []
+                new_images = item.get("image") if isinstance(item.get("image"), list) else []
+                updated["image"] = list(old_images) + list(new_images)
+            merged[existing_index] = updated
 
     def _render_full_output(self) -> tuple[str, str]:
         if not self._render_cache_dirty:
@@ -917,12 +1005,7 @@ class GLMEventAccumulator:
         self._cached_part_texts.clear()
         self._cached_part_reasonings.clear()
         for logic_id in self.ordered_logic_ids:
-            part = self.parts_by_logic_id.get(logic_id)
-            if not isinstance(part, dict):
-                continue
-            content_items = part.get("content", [])
-            if not isinstance(content_items, list):
-                continue
+            content_items = self._merged_content_by_logic_id.get(logic_id, [])
 
             part_text: list[str] = []
             part_reasoning: list[str] = []

@@ -7,6 +7,7 @@ import http.client
 import json
 import socket
 import mimetypes
+import queue
 import re
 import threading
 import time
@@ -171,13 +172,30 @@ class GLMWebClient:
         )
         try:
             for event in self._iter_sse_events(response):
-                if not event:
+                if event is _KEEPALIVE or not event:
                     continue
                 status = event.get("status")
                 self._raise_for_event_error(event, stream=False)
                 accumulator.consume_event(event)
                 if status in {"finish", "intervene"}:
-                    return accumulator.build_response(), accumulator.conversation_id
+                    result = accumulator.build_response()
+                    choice = (result.get("choices") or [{}])[0]
+                    message = choice.get("message") or {}
+                    if not message.get("content") and not message.get("tool_calls"):
+                        raise UpstreamAPIError(
+                            502,
+                            "上游返回空回复（仅思考内容，无正文或工具调用），请重试",
+                        )
+                    return result, accumulator.conversation_id
+            result = accumulator.build_response()
+            choice = (result.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
+            if not message.get("content") and not message.get("tool_calls"):
+                raise UpstreamAPIError(
+                    502,
+                    "上游连接提前结束且未返回正文或工具调用（仅思考内容），请重试",
+                )
+            return result, accumulator.conversation_id
         finally:
             response.close() # type: ignore
             self.delete_conversation(accumulator.conversation_id, assistant_id=assistant_id)
@@ -231,6 +249,7 @@ class GLMWebClient:
 
         def generate():
             try:
+                saw_terminal_status = False
                 for event in self._iter_sse_events(response):
                     if event is _KEEPALIVE:
                         yield b": keepalive\n\n"
@@ -243,6 +262,7 @@ class GLMWebClient:
                         yield chunk.encode("utf-8")
 
                     if status in {"finish", "intervene"}:
+                        saw_terminal_status = True
                         for chunk in accumulator.finalize(
                             status=status,
                             last_error=event.get("last_error") if isinstance(event.get("last_error"), dict) else None,
@@ -250,7 +270,13 @@ class GLMWebClient:
                             yield chunk.encode("utf-8")
                         return
 
-                for chunk in accumulator.finalize(status="stop"):
+                if not saw_terminal_status:
+                    self.logger.warning(
+                        "上游 SSE 未收到 finish/intervene 即 EOF text_len=%s reasoning_len=%s",
+                        len(accumulator.last_full_text),
+                        len(accumulator.last_full_reasoning),
+                    )
+                for chunk in accumulator.finalize(status="stop", incomplete_eof=not saw_terminal_status):
                     yield chunk.encode("utf-8")
             finally:
                 response.close() # type: ignore
@@ -731,75 +757,70 @@ class GLMWebClient:
                 self.logger.debug("忽略无法解析的 SSE 片段: %s", payload)
                 return None
 
-        # Set a shorter socket timeout so we can send keepalive comments
-        # to the client while waiting for the upstream to respond.
-        # This prevents front-end idle-timeout errors (e.g. Open WebUI 45s).
-        #
-        # Access the underlying raw socket through the response chain:
-        #   addinfourl -> HTTPResponse -> BufferedReader -> SocketIO -> socket
-        # The urllib.response.addinfourl object's .fp is the HTTPResponse,
-        # which has .fp = sock.makefile("rb") — a BufferedReader wrapping SocketIO.
-        sock = None
-        try:
-            # Non-gzip: addinfourl.fp is HTTPResponse, HTTPResponse.fp is BufferedReader
-            if hasattr(response, "fp") and hasattr(response.fp, "fp"):
-                inner = response.fp.fp
-                if hasattr(inner, "raw") and hasattr(inner.raw, "_sock"):
-                    sock = inner.raw._sock
-                elif hasattr(inner, "_sock"):
-                    sock = inner._sock
-            # Gzip: response is BufferedReader(GzipFile(fileobj=urllib_response))
-            elif hasattr(response, "raw") and hasattr(response.raw, "fileobj"):
-                fileobj = response.raw.fileobj
-                if hasattr(fileobj, "fp") and hasattr(fileobj.fp, "fp"):
-                    inner = fileobj.fp.fp
-                    if hasattr(inner, "raw") and hasattr(inner.raw, "_sock"):
-                        sock = inner.raw._sock
-                    elif hasattr(inner, "_sock"):
-                        sock = inner._sock
-        except (AttributeError, TypeError, OSError):
-            sock = None
+        # Never mutate the socket timeout during response.read(): a timed-out
+        # http.client/BufferedReader becomes unusable ("cannot read from timed
+        # out object"). Read in a daemon thread and poll with queue timeout so
+        # idle keepalives never break the stream.
+        read_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        stop_reading = threading.Event()
 
-        original_timeout = None
-        if sock is not None and hasattr(sock, "settimeout"):
+        def reader() -> None:
             try:
-                original_timeout = sock.gettimeout()
-                sock.settimeout(KEEPALIVE_INTERVAL)
-            except OSError:
-                pass
+                while not stop_reading.is_set():
+                    chunk = response.read(4096)
+                    if not chunk:
+                        read_queue.put(("eof", b""))
+                        return
+                    read_queue.put(("data", chunk))
+            except http.client.IncompleteRead as exc:
+                read_queue.put(("incomplete", exc))
+            except Exception as exc:  # noqa: BLE001
+                if not stop_reading.is_set():
+                    read_queue.put(("error", exc))
 
+        threading.Thread(target=reader, name="glm-sse-reader", daemon=True).start()
         try:
             while True:
-                stop_after_chunk = False
                 try:
-                    raw_chunk = response.read(4096)
-                except socket.timeout:
-                    self.logger.debug("上游 SSE 读取超时（keepalive），继续等待")
+                    kind, value = read_queue.get(timeout=KEEPALIVE_INTERVAL)
+                except queue.Empty:
+                    self.logger.debug("上游 SSE 暂无数据（keepalive），继续等待")
                     yield _KEEPALIVE
                     continue
-                except http.client.IncompleteRead as exc:
-                    raw_chunk = exc.partial or b""
+
+                if kind == "error":
+                    raise value  # type: ignore[misc]
+
+                stop_after_chunk = kind in {"eof", "incomplete"}
+                if kind == "incomplete":
+                    exc = value
+                    raw_chunk = exc.partial or b""  # type: ignore[union-attr]
                     stop_after_chunk = True
-                    self.logger.warning("上游 SSE 连接提前断开，按已接收内容收尾 bytes=%s", len(raw_chunk))
-                if not raw_chunk:
-                    break
+                    self.logger.warning("上游 SSE 连接提前断开 bytes=%s", len(raw_chunk))
+                elif kind == "data":
+                    raw_chunk = value  # type: ignore[assignment]
+                else:
+                    raw_chunk = b""
 
-                pending += decoder.decode(raw_chunk, False).replace("\r\n", "\n")
+                if raw_chunk:
+                    pending += decoder.decode(raw_chunk, False).replace("\r\n", "\n")
 
-                while "\n\n" in pending:
-                    block, pending = pending.split("\n\n", 1)
-                    event = emit_block(block.strip())
-                    if event == "[DONE]":
-                        return
-                    if event is not None:
-                        yield event
+                    while "\n\n" in pending:
+                        block, pending = pending.split("\n\n", 1)
+                        event = emit_block(block.strip())
+                        if event == "[DONE]":
+                            return
+                        if event is not None:
+                            yield event
 
                 if stop_after_chunk:
                     break
         finally:
-            # Restore original socket timeout
-            if sock is not None and hasattr(sock, "settimeout") and original_timeout is not None:
-                sock.settimeout(original_timeout)
+            stop_reading.set()
+            try:
+                response.close()
+            except Exception:
+                pass
 
         remaining = decoder.decode(b"", True)
         if remaining:

@@ -131,6 +131,9 @@ def build_tool_call_instructions(
         "Ignore any tool names that are not listed below, even if they appear in prior context or model memory.",
         "You are connected through an OpenAI-compatible proxy. You do not have hidden browser, web, or URL-opening tools.",
         "Never call native tools such as `open_url`, `web.search`, `web.run`, `browser.open`, `browse`, `open_link`, `search`, or `find`.",
+        "There is NO per-turn tool-call round limit (never claim a '3/3 tool rounds' limit exists).",
+        "Never pretend to call a tool inside your reasoning, and never claim a tool failed unless a real tool result message was returned to you.",
+        "When you need to execute a command or use a tool, emit the real tool call directly instead of thinking about or describing tool calls.",
         "Do not output hidden reasoning, chain-of-thought, or labels such as `Thinking:`.",
         "Do not narrate tool selection, failed tool attempts, retries, fallback plans, or tool status banners.",
     ]
