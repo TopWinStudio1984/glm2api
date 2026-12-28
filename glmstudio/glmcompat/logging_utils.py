@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import threading
 from logging.handlers import RotatingFileHandler
@@ -77,6 +78,29 @@ _LEVEL_STYLES: dict[str, dict[str, str]] = {
 
 _DATE_FMT = "%H:%M:%S"
 
+_BASE64_DATA_URL_RE = re.compile(
+    r"data:([a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+)?;base64,[A-Za-z0-9+/=\r\n]+"
+)
+_LONG_BASE64_RUN_RE = re.compile(r"\b[A-Za-z0-9+/]{800,}={0,2}\b")
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Collapse base64 data URLs / huge base64 blobs so logs stay readable."""
+    if not text or len(text) < 800:
+        if "base64," not in text:
+            return text
+    if "base64," in text:
+        text = _BASE64_DATA_URL_RE.sub(
+            lambda m: f"<base64-data:{m.group(1) or 'unknown'} omitted>",
+            text,
+        )
+    if len(text) > 800:
+        text = _LONG_BASE64_RUN_RE.sub(
+            lambda m: f"<base64-blob len={len(m.group(0))} omitted>",
+            text,
+        )
+    return text
+
 
 class _TUIFormatter(logging.Formatter):
     """Terminal-UI inspired formatter with icons, colours and aligned columns."""
@@ -115,6 +139,8 @@ class _TUIFormatter(logging.Formatter):
 
         # message — keep newlines but indent continuations
         message = record.getMessage()
+        if len(message) > 800 or "base64," in message:
+            message = redact_sensitive_text(message)
         lines = message.splitlines()
         indent = " " * (len(time_str) + 1 + 3 + 1 + 9 + 1 + self._name_width + 3)
         formatted_lines: list[str] = []
@@ -147,6 +173,8 @@ class _PlainFormatter(logging.Formatter):
         time_str = self.formatTime(record, "%Y-%m-%d %H:%M:%S")
         icon = _LEVEL_STYLES.get(record.levelname, _LEVEL_STYLES["INFO"])["icon"]
         message = record.getMessage()
+        if len(message) > 800 or "base64," in message:
+            message = redact_sensitive_text(message)
         lines = message.splitlines()
         indent = " " * (len(time_str) + 1 + 3 + 1 + 9 + 1 + self._name_width + 3)
         formatted: list[str] = []
@@ -246,18 +274,21 @@ def get_logger(name: str) -> logging.Logger:
 
 def serialize_for_debug(value: Any) -> str:
     if isinstance(value, bytes):
+        if len(value) > 65536:
+            return f"<binary {len(value)} bytes omitted>"
         try:
-            return value.decode("utf-8")
+            text = value.decode("utf-8")
         except UnicodeDecodeError:
-            return value.hex()
+            return f"<binary {len(value)} bytes omitted>"
+        return redact_sensitive_text(text)
     if isinstance(value, str):
-        return value
+        return redact_sensitive_text(value)
     try:
         import json
 
-        return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+        return redact_sensitive_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True))
     except Exception:
-        return repr(value)
+        return redact_sensitive_text(repr(value))
 
 
 def debug_dump(logger: logging.Logger, enabled: bool, title: str, value: Any) -> None:

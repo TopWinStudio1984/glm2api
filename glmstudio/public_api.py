@@ -438,6 +438,11 @@ def anthropic_messages(request: Request, payload: dict = Body(...)):
 
     try:
         rt, result, kind = call_with_failover(pool, openai_payload, stream)
+    except UpstreamAPIError as exc:
+        db.add_event({"key_id": ctx.id, "key_name": ctx.name, "model": model,
+                      "status": "error", "error": str(exc), "latency_ms": int((time.time() - start) * 1000),
+                      "client_ip": _client_ip(request)})
+        return _error_response(str(exc), exc.status_code if exc.status_code else 502)
     except Exception as exc:  # noqa: BLE001
         db.add_event({"key_id": ctx.id, "key_name": ctx.name, "model": model,
                       "status": "error", "error": str(exc), "latency_ms": int((time.time() - start) * 1000),

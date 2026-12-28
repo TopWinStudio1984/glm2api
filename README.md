@@ -22,6 +22,11 @@
 - **零构建前端**：管理面板纯静态文件，无 CDN 依赖，国内 VPS 直接可用
 - **持久化**：SQLite（WAL），单文件，重启不丢配置
 
+> 图片 / 文件附件：支持 OpenAI `image_url`（含 `data:image/...;base64,...`）与 `file` 附件，会先上传到
+> chatglm.cn 官方 `productivity-api/file/chat_upload` 接口再按官网消息结构发送，并对同一文件做哈希缓存避免每轮重复上传。
+> 官网该上传接口**要求已登录的 GLM 账号**（在「账号池」中添加的网页账号 refresh_token 即可，游客 token 会被上游拒绝）；
+> 日志与提示词会自动剥离 base64 原文，避免刷屏与 token 膨胀。
+
 ## 快速开始（macOS / Linux 本地）
 
 ```bash

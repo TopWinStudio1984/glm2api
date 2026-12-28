@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import codecs
 import gzip
+import hashlib
 import http.client
 import json
 import os
@@ -39,8 +40,9 @@ from .translator import (
 )
 
 
-FILE_UPLOAD_URL_SUFFIX = "/backend-api/assistant/file_upload"
+FILE_UPLOAD_URL_SUFFIX = "/productivity-api/file/chat_upload"
 FILE_SIZE_LIMIT = 100 * 1024 * 1024
+FILE_UPLOAD_CACHE_MAX = 256
 # Sentinel: yielded by _iter_sse_events when upstream has no data for a while,
 # so generate() can send an SSE keepalive comment to the client.
 _KEEPALIVE = object()
@@ -143,6 +145,9 @@ class GLMWebClient:
             wait_timeout=config.glm_queue_wait_timeout,
             max_concurrency=config.glm_max_concurrency,
         )
+        # Cache uploaded cloud file metadata by content hash so multi-turn
+        # conversations do not re-upload the same image/file on every request.
+        self._file_ref_cache: dict[str, dict[str, object]] = {}
 
     def _resolve_tools(self, openai_payload: dict[str, object]) -> tuple[list[dict[str, object]] | None, set[str] | None]:
         raw_tools = list(openai_payload.get("tools", [])) if isinstance(openai_payload.get("tools"), list) else None # type: ignore
@@ -572,9 +577,14 @@ class GLMWebClient:
         )
         debug_dump(self.logger, self.config.debug_dump_all, "OpenAI 原始 chat 请求 payload", openai_payload)
         debug_dump(self.logger, self.config.debug_dump_all, "转换后的 GLM messages", converted_messages)
-        refs = self._upload_referenced_files(list(openai_payload.get("messages", []))) # type: ignore
+        refs = self._upload_referenced_files(
+            list(openai_payload.get("messages", [])),  # type: ignore[arg-type]
+            assistant_id=assistant_id,
+            preferred_account_index=preferred_account_index,
+        )
         if refs:
-            converted_messages[0]["content"] = refs + list(converted_messages[0]["content"]) # type: ignore
+            # Official frontend order: text block first, then image/file blocks.
+            converted_messages[0]["content"] = list(converted_messages[0]["content"]) + refs # type: ignore
             debug_dump(self.logger, self.config.debug_dump_all, "附加上传引用后的 GLM messages", converted_messages)
 
         chat_mode = resolve_chat_mode(
@@ -1001,9 +1011,23 @@ class GLMWebClient:
             if event not in (None, "[DONE]"):
                 yield event
 
-    def _upload_referenced_files(self, messages: list[dict[str, object]]) -> list[dict[str, object]]:
-        refs: list[dict[str, object]] = []
-        for message in messages:
+    def _upload_referenced_files(
+        self,
+        messages: list[dict[str, object]],
+        assistant_id: str | None = None,
+        preferred_account_index: int | None = None,
+    ) -> list[dict[str, object]]:
+        last_user_index = -1
+        for idx, message in enumerate(messages):
+            if str(message.get("role", "")).strip() == "user":
+                last_user_index = idx
+
+        pending: list[tuple[str, bool, bool]] = []
+        for msg_idx, message in enumerate(messages):
+            # Only send attachments that belong to user messages; assistant/tool
+            # history items are represented as text placeholders.
+            if str(message.get("role", "")).strip() != "user":
+                continue
             content = message.get("content")
             if not isinstance(content, list):
                 continue
@@ -1012,79 +1036,230 @@ class GLMWebClient:
                     continue
                 item_type = item.get("type")
                 if item_type == "image_url":
-                    url = item.get("image_url", {}).get("url")
+                    image_info = item.get("image_url")
+                    url = image_info.get("url") if isinstance(image_info, dict) else None
                     if isinstance(url, str) and url:
-                        ref = self._upload_file_reference(url, is_image=True)
-                        if ref:
-                            refs.append(ref)
+                        pending.append((url, True, msg_idx == last_user_index))
                 elif item_type == "file":
-                    url = item.get("file_url", {}).get("url")
+                    file_info = item.get("file_url")
+                    url = file_info.get("url") if isinstance(file_info, dict) else None
                     if isinstance(url, str) and url:
-                        ref = self._upload_file_reference(url, is_image=False)
-                        if ref:
-                            refs.append(ref)
-        if refs:
-            self.logger.info("上传附件完成 成功数=%s", len(refs))
-        return refs
+                        pending.append((url, False, msg_idx == last_user_index))
 
-    def _upload_file_reference(self, file_url: str, is_image: bool) -> dict[str, object] | None:
+        if not pending:
+            return []
+
+        metas: list[dict[str, object]] = []
+        seen_keys: set[str] = set()
+        for url, is_image, is_latest_user in pending:
+            dedup_key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            try:
+                meta = self._upload_file_reference(
+                    url,
+                    is_image=is_image,
+                    assistant_id=assistant_id,
+                    preferred_account_index=preferred_account_index,
+                )
+                if meta:
+                    metas.append(meta)
+            except UpstreamAPIError as exc:
+                if is_latest_user:
+                    raise
+                self.logger.warning(
+                    "历史消息附件上传失败已跳过 (image=%s): %s",
+                    is_image,
+                    str(exc)[:300],
+                )
+
+        if not metas:
+            return []
+
+        images: list[dict[str, object]] = []
+        files: list[dict[str, object]] = []
+        for meta in metas:
+            file_url = str(meta.get("file_url") or "")
+            file_name = str(meta.get("file_name") or "attachment")
+            file_size = meta.get("file_size") or 0
+            order = len(images) + len(files)
+            if meta.get("is_image"):
+                images.append({
+                    "file_id": meta.get("file_id"),
+                    "file_name": file_name,
+                    "file_size": file_size,
+                    "file_url": file_url,
+                    "image_url": meta.get("image_url") or file_url,
+                    "url": meta.get("url") or file_url,
+                    "order": order,
+                    "width": 0,
+                    "height": 0,
+                })
+            else:
+                files.append({
+                    "file_id": meta.get("file_id"),
+                    "file_name": file_name,
+                    "file_url": file_url,
+                    "file_size": file_size,
+                    "url": meta.get("url") or file_url,
+                    "order": order,
+                    "width": 0,
+                    "height": 0,
+                })
+
+        self.logger.info("上传附件完成 图片=%s 文件=%s", len(images), len(files))
+        blocks: list[dict[str, object]] = []
+        if images:
+            blocks.append({"type": "image", "image": images})
+        if files:
+            blocks.append({"type": "file", "file": files})
+        return blocks
+
+    def _ordered_logged_in_accounts(self, preferred_account_index: int | None) -> list[int]:
+        account_count = self.auth.get_account_count()
+        start = (
+            preferred_account_index % account_count
+            if preferred_account_index is not None and account_count > 0
+            else self.auth.get_current_account_index()
+        )
+        ordered = [(start + offset) % account_count for offset in range(account_count)]
+        return [idx for idx in ordered if not self.auth.is_guest_account(idx)]
+
+    def _upload_file_reference(
+        self,
+        file_url: str,
+        is_image: bool,
+        assistant_id: str | None = None,
+        preferred_account_index: int | None = None,
+    ) -> dict[str, object] | None:
         try:
             filename, mime_type, payload = self._fetch_file_payload(file_url)
-            boundary = _make_boundary()
-            body = self._build_multipart(boundary, filename, mime_type, payload)
-            upload_url = f"{self.config.glm_base_url}{FILE_UPLOAD_URL_SUFFIX}"
+        except Exception as exc:
+            raise UpstreamAPIError(400, f"读取附件失败 ({self._short_url_label(file_url)}): {exc}") from exc
+
+        payload_hash = hashlib.sha256(payload).hexdigest()
+        cache_key = f"{'img' if is_image else 'file'}:{payload_hash}"
+        cached = self._file_ref_cache.get(cache_key)
+        if cached is not None:
+            self.logger.debug("命中附件上传缓存 filename=%s bytes=%s", filename, len(payload))
+            return cached
+
+        candidates = self._ordered_logged_in_accounts(preferred_account_index)
+        if not candidates:
+            raise UpstreamAPIError(
+                400,
+                "图片/文件附件上传失败：官网新上传接口（/productivity-api/file/chat_upload）"
+                "拒绝游客 token，请在 glm2api 后台配置已登录的 GLM 账号（refresh_token）后重试。",
+            )
+
+        assistant_id = assistant_id or self.config.glm_assistant_id
+        upload_url = f"{self.config.glm_base_url}{FILE_UPLOAD_URL_SUFFIX}"
+        if os.environ.get("GLM_FILE_UPLOAD_URL"):
+            upload_url = os.environ["GLM_FILE_UPLOAD_URL"].strip() or upload_url
+
+        last_error: Exception | None = None
+        for account_index in candidates:
+            body, boundary = self._build_multipart(
+                filename, mime_type, payload, assistant_id=assistant_id
+            )
             debug_dump(
                 self.logger,
                 self.config.debug_dump_all,
-                f"准备上传附件 url={file_url} filename={filename} mime={mime_type}",
-                {"filename": filename, "mime_type": mime_type, "bytes": len(payload)},
+                "准备上传附件",
+                {
+                    "url": self._short_url_label(file_url),
+                    "filename": filename,
+                    "mime_type": mime_type,
+                    "bytes": len(payload),
+                    "account_index": account_index,
+                },
             )
 
-            def send_request(account_index: int, access_token: str):
+            try:
+                access_token = self.auth.get_access_token_for_account(account_index)
                 timestamp, nonce, sign = build_sign()
+                headers = self.auth.get_browser_headers(app_fr="default")
+                headers.pop("Content-Type", None)
+                headers.update({
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Referer": "https://chatglm.cn/",
+                    "X-Nonce": nonce,
+                    "X-Sign": sign,
+                    "X-Timestamp": timestamp,
+                })
                 request = urllib.request.Request(
                     upload_url,
                     method="POST",
                     data=body,
-                    headers={
-                        **self.auth.get_browser_headers(),
-                        "Authorization": f"Bearer {access_token}",
-                        "Content-Type": f"multipart/form-data; boundary={boundary}",
-                        "Referer": "https://chatglm.cn/",
-                        "X-Nonce": nonce,
-                        "X-Sign": sign,
-                        "X-Timestamp": timestamp,
-                    },
+                    headers=headers,
                 )
                 request.headers["X-Request-Id"] = self.auth.next_request_id_for_account(account_index)
                 request.headers["X-Device-Id"] = self.auth.get_device_id_for_account(account_index)
-                debug_dump(
-                    self.logger,
-                    self.config.debug_dump_all,
-                    f"转发到 GLM 的 file_upload 请求头 account={account_index}",
-                    dict(request.header_items()),
-                )
-                debug_dump(
-                    self.logger,
-                    self.config.debug_dump_all,
-                    f"转发到 GLM 的 file_upload 原始请求体 account={account_index}",
-                    body,
-                )
-                return urllib.request.urlopen(request, timeout=self.config.request_timeout)
+                with urllib.request.urlopen(request, timeout=self.config.request_timeout) as response:
+                    data = self.auth.read_json_response(response)
+            except urllib.error.HTTPError as exc:
+                error_payload = self._read_error_payload(exc)
+                message = self._build_error_message(exc.code, error_payload)
+                last_error = UpstreamAPIError(status_code=exc.code, message=message, payload=error_payload)
+                if exc.code in (401, 403):
+                    continue
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                break
 
-            with self._call_with_account_failover("file_upload", send_request) as response: # type: ignore
-                result = self.auth.read_json_response(response).get("result", {})
-            debug_dump(self.logger, self.config.debug_dump_all, "GLM 文件上传响应 result", result)
-            source_id = result.get("source_id") # type: ignore
-            file_result_url = result.get("file_url", file_url) # type: ignore
-            if not source_id:
-                return None
-            if is_image:
-                return {"type": "image_url", "image_url": {"url": file_result_url or source_id}}
-            return {"type": "file", "file": [{"source_id": source_id, "file_url": file_result_url}]}
-        except Exception as exc:
-            self.logger.warning("上传附件失败 url=%s error=%s", file_url, exc)
-            return None
+            result = data.get("result")
+            if not isinstance(result, dict):
+                result = {}
+            file_id = result.get("file_id") or result.get("source_id")
+            uploaded_url = result.get("file_url") or result.get("url") or ""
+            message = str(data.get("message") or "")
+            if file_id and uploaded_url:
+                meta: dict[str, object] = {
+                    "is_image": is_image,
+                    "file_id": file_id,
+                    "file_name": str(result.get("file_name") or filename),
+                    "file_size": result.get("file_size") or len(payload),
+                    "file_type": result.get("file_type") or mime_type,
+                    "file_url": uploaded_url,
+                    "image_url": result.get("image_url") or uploaded_url,
+                    "url": uploaded_url,
+                }
+                if len(self._file_ref_cache) >= FILE_UPLOAD_CACHE_MAX:
+                    oldest_key = next(iter(self._file_ref_cache))
+                    self._file_ref_cache.pop(oldest_key, None)
+                self._file_ref_cache[cache_key] = meta
+                return meta
+
+            status_inner = data.get("status")
+            error_text = message or f"上传响应缺少 file_id (status={status_inner})"
+            status_code = 401 if status_inner == 40103 or "login" in error_text.lower() else 502
+            last_error = UpstreamAPIError(status_code=status_code, message=error_text, payload=data)
+            if status_code == 401:
+                continue
+            break
+
+        err_msg = str(last_error)[:300] if last_error else "未知错误"
+        self.logger.warning(
+            "上传附件失败 url=%s filename=%s error=%s",
+            self._short_url_label(file_url),
+            locals().get("filename", "unknown"),
+            err_msg,
+        )
+        if isinstance(last_error, UpstreamAPIError):
+            raise last_error
+        raise UpstreamAPIError(502, f"附件上传失败: {err_msg}") from last_error
+
+    @staticmethod
+    def _short_url_label(url: str) -> str:
+        if url.startswith("data:"):
+            header = url.split(",", 1)[0]
+            return f"{header},<base64 omitted>"
+        if len(url) > 120:
+            return url[:120] + "..."
+        return url
 
     def _fetch_file_payload(self, file_url: str) -> tuple[str, str, bytes]:
         if file_url.startswith("data:"):
@@ -1092,6 +1267,8 @@ class GLMWebClient:
             mime_type = header.split(";")[0][5:] or "application/octet-stream"
             extension = mimetypes.guess_extension(mime_type) or ".bin"
             payload = base64.b64decode(encoded)
+            if len(payload) > FILE_SIZE_LIMIT:
+                raise ValueError("文件超过 100MB，拒绝上传。")
             return f"upload-{uuid.uuid4().hex}{extension}", mime_type, payload
 
         parsed = urllib.parse.urlparse(file_url)
@@ -1104,14 +1281,36 @@ class GLMWebClient:
         mime_type = mime_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
         return filename, mime_type, payload
 
-    def _build_multipart(self, boundary: str, filename: str, mime_type: str, payload: bytes) -> bytes:
-        start = (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-            f"Content-Type: {mime_type}\r\n\r\n"
-        ).encode("utf-8")
-        end = f"\r\n--{boundary}--\r\n".encode("utf-8")
-        return start + payload + end
+    def _build_multipart(
+        self,
+        filename: str,
+        mime_type: str,
+        payload: bytes,
+        assistant_id: str,
+        boundary: str | None = None,
+    ) -> tuple[bytes, str]:
+        boundary = boundary or _make_boundary()
+        safe_name = filename.replace('"', "_").replace("\r", "").replace("\n", "")
+        parts: list[bytes] = []
+        for field_name, value in (("from", "claw"), ("assistant_id", assistant_id)):
+            parts.append(
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{field_name}"\r\n\r\n'
+                    f"{value}\r\n"
+                ).encode("utf-8")
+            )
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+                f"Content-Type: {mime_type}\r\n\r\n"
+            ).encode("utf-8")
+            + payload
+            + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        return b"".join(parts), boundary
 
     def _wrap_stream_response(self, response):
         content_encoding = response.headers.get("Content-Encoding", "").lower()
@@ -1142,8 +1341,11 @@ class GLMWebClient:
         if status_code != 429:
             return False
         message = str(payload.get("message", ""))
-        inner_status = payload.get("status")
-        return inner_status == 10061 or "请等待其他对话生成完毕" in message
+        # 10061 (quota/rate limit) will not recover by sleeping on the same account
+        # for 60s; let it bubble up so _call_with_account_failover refreshes guest
+        # tokens or switches to another account immediately. Only retry genuine
+        # conversation-concurrency busy errors here.
+        return "请等待其他对话生成完毕" in message
 
     def _build_error_message(self, status_code: int, payload: dict[str, object]) -> str:
         message = str(payload.get("message", "")).strip()

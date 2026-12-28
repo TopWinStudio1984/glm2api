@@ -51,11 +51,17 @@ def extract_text_content(content: object) -> str:
         if item_type == "text":
             text_parts.append(str(item.get("text", "")))
         elif item_type == "image_url":
-            url = item.get("image_url", {}).get("url", "")
-            text_parts.append(f"[image:{url}]")
+            # Never inline data:image/...;base64,... into prompt text (bloats tokens & logs).
+            text_parts.append("[图片]")
         elif item_type == "file":
-            url = item.get("file_url", {}).get("url", "")
-            text_parts.append(f"[file:{url}]")
+            file_info = item.get("file_url")
+            if isinstance(file_info, dict):
+                filename = file_info.get("file_name") or file_info.get("filename")
+            else:
+                filename = None
+            if not filename and isinstance(item.get("filename"), str):
+                filename = item.get("filename")
+            text_parts.append(f"[文件:{filename}]" if filename else "[文件附件]")
     return "\n".join(part for part in text_parts if part)
 
 
