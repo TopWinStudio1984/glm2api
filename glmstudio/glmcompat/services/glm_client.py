@@ -25,13 +25,12 @@ from typing import Callable
 
 from ..config import AppConfig
 from ..logging_utils import debug_dump
-from ..utils.tool_protocol import NATIVE_IMAGE_TOOL_NAMES
+from ..utils.tool_protocol import NATIVE_IMAGE_TOOL_NAMES, serialize_tool_call_block
 from .glm_auth import GLMAccessTokenManager, build_sign
 from .translator import (
     BLOCKED_NATIVE_TOOL_NAMES,
     GLMEventAccumulator,
     SERVER_SIDE_TOOL_NAMES,
-    codex_image_paths,
     convert_messages,
     extract_recent_user_url,
     filter_tools,
@@ -213,7 +212,7 @@ class GLMWebClient:
                     break
                 if is_spin:
                     spin_retries_left -= 1
-                attempt_payload = self._payload_with_retry_hint(attempt_payload, exc)
+                attempt_payload = self._payload_with_retry_hint(attempt_payload, exc, self._resolve_tools(attempt_payload)[0])
                 self.logger.warning(
                     "非流式上游未产出有效内容，准备重试 attempt=%s/%s error=%s",
                     attempt + 1,
@@ -224,14 +223,44 @@ class GLMWebClient:
         raise last_exc
 
     @staticmethod
-    def _payload_with_retry_hint(payload: dict[str, object], exc: UpstreamAPIError) -> dict[str, object]:
+    @staticmethod
+    def _example_tool_call(tools: list[dict[str, object]] | None) -> str:
+        for tool in tools or []:
+            function = tool.get("function") if isinstance(tool, dict) else None
+            if not isinstance(function, dict):
+                continue
+            name = str(function.get("name") or "").strip()
+            schema = function.get("parameters")
+            properties = schema.get("properties") if isinstance(schema, dict) else None
+            required = schema.get("required") if isinstance(schema, dict) else None
+            if not name or not isinstance(properties, dict):
+                continue
+            keys = [str(k) for k in (required or []) if str(k) in properties] or list(properties)[:1]
+            arguments = {
+                key: 80 if str(properties[key].get("type")) == "integer" else (
+                    0.01 if str(properties[key].get("type")) == "number" else "."
+                )
+                for key in keys if isinstance(properties[key], dict)
+            }
+            return serialize_tool_call_block(name, arguments)
+        return ""
+
+    def _payload_with_retry_hint(
+        self,
+        payload: dict[str, object],
+        exc: UpstreamAPIError,
+        tools: list[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
         """Keep the last real user turn intact, including attachment error handling."""
         cloned = dict(payload)
         messages = [dict(m) for m in list(payload.get("messages", [])) if isinstance(m, dict)]  # type: ignore[union-attr]
         if isinstance(exc, NativeToolSpinError):
+            example = self._example_tool_call(tools)
+            example_text = f" Emit exactly this structure (replace placeholder values as needed):\n{example}" if example else ""
             hint = (
-                "[Proxy correction] Continue the user's task using only the declared client tools. "
-                "Emit the required DSML block directly in visible assistant text."
+                "[Proxy correction] Platform URL-opening and other built-in tools are unavailable. "
+                "Continue the user's task using only the declared client tools. Do not narrate a plan; "
+                f"emit one DSML tool call directly in visible assistant text.{example_text}"
             )
             if NATIVE_IMAGE_TOOL_NAMES.intersection(exc.payload.get("native_tool_names", [])):
                 cloned["_glm_image_fallback"] = True
@@ -358,7 +387,7 @@ class GLMWebClient:
                     break
                 if is_spin:
                     spin_retries_left -= 1
-                attempt_payload = self._payload_with_retry_hint(attempt_payload, exc)
+                attempt_payload = self._payload_with_retry_hint(attempt_payload, exc, self._resolve_tools(attempt_payload)[0])
                 self.logger.warning(
                     "流式预读未产出有效内容，准备重试 round=%s/%s error=%s",
                     round_idx + 1,
@@ -646,11 +675,12 @@ class GLMWebClient:
         preferred_account_index: int | None,
     ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
         """Use the same selection for the transcript and the web attachment blocks."""
-        local_tools = (allowed_tools or set()) & {"exec_command", "view_image"}
+        coding_tools = bool(allowed_tools)
+        can_view_images = "view_image" in (allowed_tools or set())
         last_user = max((i for i, msg in enumerate(messages) if msg.get("role") == "user"), default=-1)
         last_assistant = max((i for i, msg in enumerate(messages) if msg.get("role") == "assistant"), default=-1)
         tool_results: list[str] = []
-        current = history = local = 0
+        current = history = 0
         for i, msg in enumerate(messages):
             role = msg.get("role")
             if role not in ("user", "tool"):
@@ -658,37 +688,32 @@ class GLMWebClient:
             content = msg.get("content")
             if not isinstance(content, list):
                 continue
-            remaining = [p for p in content if not (isinstance(p, dict) and p.get("type") == "image_url")]
-            count = len(content) - len(remaining)
-            if not count:
-                continue
             if role == "tool":
+                remaining = [p for p in content if not (isinstance(p, dict) and p.get("type") == "image_url")]
                 # Only a fresh view_image result may supply pixels. Do not fetch
                 # URLs supplied by tool output or replay previous tool screenshots.
                 if (
                     i > max(last_user, last_assistant)
                     and msg.get("name") == "view_image"
-                    and "view_image" in local_tools
+                    and can_view_images
                     and not image_fallback
                 ):
                     inline = [p for p in content if _is_inline_image(p)]
                     tool_results.extend(p["image_url"]["url"] for p in inline)
                     remaining.extend(inline)
+                if len(remaining) == len(content):
+                    continue
             elif i == last_user:
-                current = count
-                # Mixed local/remote input is ambiguous: keep all images in that case.
-                if local_tools and len(codex_image_paths(content)) == count:
-                    local = count
-                    remaining.append({
-                        "type": "text",
-                        "text": "[原图在客户端，按客户端视觉流程通过已声明工具只读查看；界面改动请修改项目代码。]",
-                    })
-                elif not image_fallback:
+                current = sum(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
+                if not image_fallback or not current:
                     continue
+                remaining = [p for p in content if not (isinstance(p, dict) and p.get("type") == "image_url")]
             else:
+                count = sum(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
                 history += count
-                if not local_tools and not image_fallback:
+                if not count or not (coding_tools or image_fallback):
                     continue
+                remaining = [p for p in content if not (isinstance(p, dict) and p.get("type") == "image_url")]
             messages[i] = {**msg, "content": remaining}
 
         refs = self._upload_referenced_files(messages, assistant_id, preferred_account_index, tool_results)
@@ -697,7 +722,7 @@ class GLMWebClient:
             counts = {key: len(items) for block in refs for key, items in block.items() if isinstance(items, list)}
             self.logger.info(
                 "附件路由 本轮图片=%s 历史图片=%s 本地引用=%s 转发图片=%s 转发文件=%s 绘图纠偏=%s 工具图片=%s",
-                current, history, local, counts.get("image", 0), counts.get("file", 0), image_fallback, tool_images,
+                current, history, 0, counts.get("image", 0), counts.get("file", 0), image_fallback, tool_images,
             )
         return messages, refs
 

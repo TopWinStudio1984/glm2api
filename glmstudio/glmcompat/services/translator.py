@@ -46,7 +46,9 @@ def _codex_image_path(match: re.Match[str]) -> str:
 
 def _replace_codex_image_open_tag(match: re.Match[str]) -> str:
     local_path = _codex_image_path(match)
-    return f"[客户端本地原图路径（只读）: {local_path}] " if local_path else ""
+    # This path belongs to the client machine; tell the model it is metadata,
+    # not a URL to pass to a browser or to exec_command on another host.
+    return f"[附件原始路径标识（非 URL，不要用它打开链接）: {local_path}] " if local_path else ""
 
 
 def codex_image_paths(content: list[object]) -> set[str]:

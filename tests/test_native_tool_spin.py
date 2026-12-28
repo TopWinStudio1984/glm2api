@@ -338,6 +338,8 @@ class ImageRoutingReplayTests(WebClientTestCase):
         first, retry = self.replay("open_url")
         self.assertEqual([i["file_id"] for i in first["image"]], ["new", "second"])
         self.assertEqual(first["image"], retry["image"])
+        self.assertIn('invoke name="exec_command"', retry["text"])
+        self.assertIn("Platform URL-opening", retry["text"])
 
     def test_view_image_result_forwarded_once_without_base64_text(self):
         self.payload = responses_to_openai({
@@ -357,12 +359,12 @@ class ImageRoutingReplayTests(WebClientTestCase):
             ],
         })
         first, retry = self.replay("image_gen")
-        self.assertEqual(self.uploads, ["data:image/png;base64,crop"])
-        self.assertEqual(first["image"][0]["file_id"], "crop")
+        self.assertEqual(self.uploads, ["data:image/png;base64,original", "data:image/png;base64,crop"])
+        self.assertEqual([i["file_id"] for i in first["image"]], ["original", "crop"])
         self.assertIn("工具图片=1", self.logs)
         self.assertNotIn("image", retry)
         self.assertIn("局部截图", retry["text"])
-        self.payload["messages"].append({"role": "assistant", "content": "已处理"})
+        self.payload["messages"].append({"role": "user", "content": "继续下一步"})
         followup, = self.replay()
         self.assertNotIn("image", followup)
 
@@ -374,15 +376,16 @@ class ImageRoutingReplayTests(WebClientTestCase):
             body, = self.replay()
             self.assertEqual(body["image"][-1]["file_id"], "new")
 
-    def test_codex_path_only_when_local_tool_is_available(self):
+    def test_codex_path_is_metadata_and_pixels_still_attached(self):
         parts = self.payload["messages"][-1]["content"]
         parts[0]["text"] += '<image name=[Image #1] path="/tmp/shot.png">'
         body, = self.replay()
-        self.assertNotIn("image", body)
-        self.assertEqual(self.uploads, ["doc"])
+        self.assertEqual([i["file_id"] for i in body["image"]], ["new"])
+        self.assertEqual(self.uploads, ["data:image/png;base64,new", "doc"])
         self.assertIn("/tmp/shot.png", body["text"])
+        self.assertIn("非 URL", body["text"])
         self.assertNotIn("/tmp/shot.png", self.logs)
-        self.assertIn("本地引用=1 转发图片=0", self.logs)
+        self.assertIn("本轮图片=1 历史图片=1 本地引用=0 转发图片=1", self.logs)
 
         parts.append(self.image("other"))
         mixed, = self.replay()
@@ -419,7 +422,7 @@ class WebSearchDeclarationAndImageTagTests(unittest.TestCase):
         self.assertNotIn("path=", text)
         self.assertIn("这张图里是什么？", text)
         self.assertIn("/tmp/shot.png", text)
-        self.assertIn("只读", text)
+        self.assertIn("非 URL", text)
         self.assertNotIn("exec_command", text)
 
     def test_image_with_tools_adds_anti_edit_image_guard(self):
