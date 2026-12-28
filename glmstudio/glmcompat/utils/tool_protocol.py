@@ -127,15 +127,12 @@ def build_tool_call_instructions(
     specific_name = str(policy.get("tool_name", "") or "")
     lines = [
         "# TOOL USE PROTOCOL",
-        "The following tool schemas are the only executable tool definitions for this turn.",
-        "Ignore any tool names that are not listed below, even if they appear in prior context or model memory.",
-        "You are connected through an OpenAI-compatible proxy. You do not have hidden browser, web, or URL-opening tools.",
-        "Never call native tools such as `open_url`, `web.search`, `web.run`, `browser.open`, `browse`, `open_link`, `search`, or `find`.",
-        "There is NO per-turn tool-call round limit (never claim a '3/3 tool rounds' limit exists).",
-        "Never pretend to call a tool inside your reasoning, and never claim a tool failed unless a real tool result message was returned to you.",
-        "When you need to execute a command or use a tool, emit the real tool call directly instead of thinking about or describing tool calls.",
-        "Do not output hidden reasoning, chain-of-thought, or labels such as `Thinking:`.",
-        "Do not narrate tool selection, failed tool attempts, retries, fallback plans, or tool status banners.",
+        f"Your only executable tools in this environment are: {available_xml_names}" + (
+            f" and {available_server_names} (server-side)" if server_tools else ""
+        ) + ".",
+        "All file reading, command execution, web access, and URL fetching must be done by emitting a tool call to one of the declared tools above.",
+        "When you want to act, emit the tool call immediately in your assistant response. Do not narrate plans to try or switch tools.",
+        "Tool results arrive in subsequent tool_result messages from the client; never claim a tool failed unless a tool_result message says so.",
     ]
 
     if server_tools:
@@ -156,8 +153,7 @@ def build_tool_call_instructions(
                 "",
                 f"DSML tools (parsed by this server): {available_xml_names}.",
                 "Only these DSML tools are available. Use their exact names and exact parameter fields from the schemas.",
-                "If a DSML tool is needed, output one executable DSML block only. Do not add prose, apologies, analysis, or progress text in the same assistant answer.",
-                "Executable DSML must appear in the final assistant text channel, not in Thinking/reasoning. Do not hide tool calls inside reasoning.",
+                "If a DSML tool is needed, output one executable DSML block in the final assistant text channel (not inside reasoning). Do not mix explanatory prose with the tool call block.",
                 "Use the DSML format below exactly.",
                 CANONICAL_TOOL_CALL_EXAMPLE,
                 "The server will parse this DSML block back into standard OpenAI tool_calls.",
@@ -177,14 +173,14 @@ def build_tool_call_instructions(
             "",
             "Rules:",
             "- Do not invent tool names outside the declared list.",
-            "- If a URL, browsing, or search action is needed, use only an explicitly listed client tool. If none is listed, explain that no such tool is available. Never use bare tool names `search` or `find` unless they are explicitly listed above.",
-            "- If you decide to call a tool, call the selected tool directly; do not say you will try, switch, retry, or use a correct tool.",
+            "- To fetch a URL or search the web, pass the URL or query as a parameter of a declared shell/file/code tool (for example via curl or python) only if such a tool is declared; otherwise state briefly that the capability is unavailable.",
+            "- If you decide to call a tool, emit the call directly instead of describing what you will try.",
             "- Never output tool-call display text such as `⚙ tool_name [...]`; output only the executable DSML block.",
             "- After receiving a tool result, answer the user directly from the result and do not repeat the earlier tool-call decision process.",
-            "- For DSML tools, do not emit OpenAI JSON tool_calls arrays, function_call objects, or any non-DSML tool syntax.",
             "- Do not mix normal explanation text with executable DSML.",
             "- Put multiple DSML invokes inside one <|DSML|tool_calls> root when you truly need multiple calls in one turn.",
             "- After a <|DSML|tool_result ...> block, continue from that result and call another tool only when necessary.",
+            '- JSON fallback is also accepted by this server if DSML is inconvenient: output only {"name":"TOOL_NAME","arguments":{"param":"value"}} (a JSON object or a ```json fenced block) with a declared tool name.',
         ]
     )
     if mode == "none":
@@ -209,6 +205,29 @@ def build_tool_call_instructions(
                 f"Do not call any tool other than `{specific_name}`.",
             ]
         )
+    return "\n".join(lines)
+
+
+def build_tool_call_reminder(
+    tool_names: list[str],
+    tool_choice_policy: dict[str, object] | None = None,
+) -> str:
+    policy = tool_choice_policy or {"mode": "auto", "tool_name": None}
+    mode = str(policy.get("mode", "auto"))
+    specific_name = str(policy.get("tool_name", "") or "")
+    names = ", ".join(tool_names)
+    lines = [
+        "# EXECUTE NOW (CLIENT TOOL CALL REMINDER)",
+        f"Declared client tools: {names}. Only calls to these exact names are executed by the client.",
+        "If the task needs file inspection, shell commands, code execution, or reading a link, emit one DSML tool call NOW as your entire response:",
+        CANONICAL_TOOL_CALL_EXAMPLE,
+    ]
+    if mode == "required":
+        lines.append("You must emit at least one DSML tool call in this response.")
+    elif mode == "specific" and specific_name:
+        lines.append(f"Emit a DSML tool call to `{specific_name}` in this response.")
+    else:
+        lines.append("Do not write a text plan or commentary about calling tools; emit the DSML block directly.")
     return "\n".join(lines)
 
 

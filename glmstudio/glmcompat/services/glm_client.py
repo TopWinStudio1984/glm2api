@@ -5,6 +5,7 @@ import codecs
 import gzip
 import http.client
 import json
+import os
 import socket
 import mimetypes
 import queue
@@ -33,8 +34,8 @@ from .translator import (
     filter_tools,
     resolve_chat_mode,
     resolve_networking,
+    resolve_request_web_meta,
     resolve_upstream_model,
-    resolve_web_model_meta,
 )
 
 
@@ -44,6 +45,13 @@ FILE_SIZE_LIMIT = 100 * 1024 * 1024
 # so generate() can send an SSE keepalive comment to the client.
 _KEEPALIVE = object()
 KEEPALIVE_INTERVAL = 30  # seconds
+# Abort upstream turns that only run the web assistant's own built-in tools.
+NATIVE_TOOL_SPIN_THRESHOLD = int(os.environ.get("GLM_NATIVE_TOOL_SPIN_THRESHOLD", "2"))
+STREAM_REASONING_HOLD_MAX_CHARS = int(os.environ.get("GLM_STREAM_REASONING_HOLD_CHARS", "16000"))
+
+
+def _native_tool_spin_threshold() -> int:
+    return max(1, int(os.environ.get("GLM_NATIVE_TOOL_SPIN_THRESHOLD", str(NATIVE_TOOL_SPIN_THRESHOLD))))
 IMAGE_SIZE_TO_ASPECT_RATIO = {
     "1024x1024": "1:1",
     "1024x1536": "2:3",
@@ -156,6 +164,27 @@ class GLMWebClient:
         return filtered_tools, {tool["function"]["name"] for tool in filtered_tools} if filtered_tools else None # type: ignore[index]
 
     def chat_completion(self, payload: dict[str, object]) -> tuple[dict[str, object], str | None]:
+        # Same-account retry for transient native-tool loops / empty turns before
+        # escalating to cross-account failover in public_api.call_with_failover.
+        max_attempts = max(1, int(os.environ.get("GLM_CHAT_SAME_ACCOUNT_RETRIES", "3")))
+        last_exc: UpstreamAPIError | None = None
+        for attempt in range(max_attempts):
+            try:
+                return self._chat_completion_once(payload)
+            except UpstreamAPIError as exc:
+                if exc.status_code != 502:
+                    raise
+                last_exc = exc
+                self.logger.warning(
+                    "非流式上游未产出有效内容，准备重试 attempt=%s/%s error=%s",
+                    attempt + 1,
+                    max_attempts,
+                    str(exc)[:200],
+                )
+        assert last_exc is not None
+        raise last_exc
+
+    def _chat_completion_once(self, payload: dict[str, object]) -> tuple[dict[str, object], str | None]:
         _, allowed_tool_names = self._resolve_tools(payload)
         lease = self.request_queue.acquire(f"chat:{payload.get('model', 'unknown')}")
         try:
@@ -177,6 +206,7 @@ class GLMWebClient:
                 status = event.get("status")
                 self._raise_for_event_error(event, stream=False)
                 accumulator.consume_event(event)
+                self._check_native_tool_spin(accumulator)
                 if status in {"finish", "intervene"}:
                     result = accumulator.build_response()
                     choice = (result.get("choices") or [{}])[0]
@@ -200,7 +230,6 @@ class GLMWebClient:
             response.close() # type: ignore
             self.delete_conversation(accumulator.conversation_id, assistant_id=assistant_id)
             lease.release()
-        return accumulator.build_response(), accumulator.conversation_id
 
     def generate_images(self, payload: dict[str, object]) -> dict[str, object]:
         lease = self.request_queue.acquire(f"image:{payload.get('model', self.config.glm_image_model_name)}")
@@ -231,10 +260,70 @@ class GLMWebClient:
             lease.release()
 
     def stream_chat_completion(self, payload: dict[str, object]):
+        """Open the upstream stream and pre-read until visible content/tool call is produced.
+
+        Doing pre-read synchronously means early upstream native-tool loops or empty
+        reasoning-only failures raise UpstreamAPIError BEFORE headers are sent to the
+        caller, so public_api.call_with_failover can switch to another account.
+        """
+        max_pre_read_rounds = max(1, int(os.environ.get("GLM_STREAM_PREREAD_MAX_ROUNDS", "3")))
+        last_exc: UpstreamAPIError | None = None
+        for round_idx in range(max_pre_read_rounds):
+            iterator = self._stream_chat_once(payload)
+            pending: list[bytes] = []
+            try:
+                for item in iterator:
+                    pending.append(item)
+                    # Reasoning is held back by _stream_chat_once until client-visible
+                    # output/tool calls exist, so any data chunk here is client-visible
+                    # output or a terminal status.
+                    if item != b": keepalive\n\n":
+                        break
+                else:
+                    raise UpstreamAPIError(502, "上游流式响应提前结束（未产出内容或工具调用）")
+            except UpstreamAPIError as exc:
+                last_exc = exc
+                self.logger.warning(
+                    "流式预读未产出有效内容，准备重试 round=%s/%s error=%s",
+                    round_idx + 1,
+                    max_pre_read_rounds,
+                    str(exc)[:200],
+                )
+                try:
+                    iterator.close()
+                except Exception:
+                    pass
+                continue
+            except Exception:
+                try:
+                    iterator.close()
+                except Exception:
+                    pass
+                raise
+
+            def chained(first: list[bytes] = pending, rest=iterator):
+                try:
+                    yield from first
+                    yield from rest
+                finally:
+                    try:
+                        rest.close()
+                    except Exception:
+                        pass
+
+            return chained()
+
+        assert last_exc is not None
+        raise last_exc
+
+    def _stream_chat_once(self, payload: dict[str, object]):
         _, allowed_tool_names = self._resolve_tools(payload)
         lease = self.request_queue.acquire(f"stream:{payload.get('model', 'unknown')}")
         try:
-            response, assistant_id = self._open_chat_stream(payload, preferred_account_index=self._get_preferred_account_index(lease.ticket))
+            response, assistant_id = self._open_chat_stream(
+                payload,
+                preferred_account_index=self._get_preferred_account_index(lease.ticket),
+            )
         except Exception:
             lease.release()
             raise
@@ -242,14 +331,31 @@ class GLMWebClient:
         accumulator = GLMEventAccumulator(
             model=str(payload["model"]),
             allowed_tool_names=allowed_tool_names,
-            fallback_tool_url=extract_recent_user_url(list(payload.get("messages", []))), # type: ignore[arg-type]
+            fallback_tool_url=extract_recent_user_url(list(payload.get("messages", []))),  # type: ignore[arg-type]
             debug_enabled=self.config.debug_dump_all,
             logger=self.logger,
         )
+        released_reasoning_len = 0
+
+        def release_pending_reasoning() -> list[bytes]:
+            nonlocal released_reasoning_len
+            full = accumulator.last_full_reasoning or ""
+            pending = full[released_reasoning_len:] if len(full) >= released_reasoning_len else full
+            released_reasoning_len = len(full)
+            if not pending:
+                return []
+            payload_chunk = {
+                "id": accumulator.response_id,
+                "object": "chat.completion.chunk",
+                "created": accumulator.created,
+                "model": accumulator.model,
+                "choices": [{"index": 0, "delta": {"reasoning_content": pending}, "finish_reason": None}],
+            }
+            return [("data: " + json.dumps(payload_chunk, ensure_ascii=False) + "\n\n").encode("utf-8")]
 
         def generate():
+            saw_terminal_status = False
             try:
-                saw_terminal_status = False
                 for event in self._iter_sse_events(response):
                     if event is _KEEPALIVE:
                         yield b": keepalive\n\n"
@@ -258,32 +364,75 @@ class GLMWebClient:
                         continue
                     self._raise_for_event_error(event, stream=True)
                     chunks, status = accumulator.consume_event(event)
-                    for chunk in chunks:
-                        yield chunk.encode("utf-8")
+                    self._check_native_tool_spin(accumulator)
+
+                    # Hold reasoning while the model has produced only thinking so far;
+                    # release held reasoning right before visible text/tool calls.
+                    if accumulator.has_client_output() or len(accumulator.last_full_reasoning) >= STREAM_REASONING_HOLD_MAX_CHARS:
+                        for chunk in release_pending_reasoning():
+                            yield chunk
+                        for chunk in chunks:
+                            yield chunk.encode("utf-8")
 
                     if status in {"finish", "intervene"}:
                         saw_terminal_status = True
-                        for chunk in accumulator.finalize(
+                        tail_chunks = accumulator.finalize(
                             status=status,
                             last_error=event.get("last_error") if isinstance(event.get("last_error"), dict) else None,
-                        ):
-                            yield chunk.encode("utf-8")
+                        )
+                        if accumulator.has_client_output():
+                            for chunk in release_pending_reasoning():
+                                yield chunk
+                            for chunk in tail_chunks:
+                                yield chunk.encode("utf-8")
+                        else:
+                            # Only reasoning and no visible output/tools: raise so
+                            # pre-read retry or caller failover can retry cleanly.
+                            err_reason = (
+                                "上游模型仅输出思考内容，未产出正文或工具调用"
+                            )
+                            self.logger.warning(
+                                "流式空产出保护触发 model=%s reasoning_len=%s native_tools=%s",
+                                accumulator.model,
+                                len(accumulator.last_full_reasoning),
+                                accumulator.unallowed_native_tool_count,
+                            )
+                            raise UpstreamAPIError(502, err_reason)
                         return
 
-                if not saw_terminal_status:
-                    self.logger.warning(
-                        "上游 SSE 未收到 finish/intervene 即 EOF text_len=%s reasoning_len=%s",
-                        len(accumulator.last_full_text),
-                        len(accumulator.last_full_reasoning),
+                tail_chunks = accumulator.finalize(status="stop", incomplete_eof=True)
+                if not accumulator.has_client_output():
+                    raise UpstreamAPIError(
+                        502,
+                        "上游连接提前结束且未返回正文或工具调用（仅思考内容），请重试",
                     )
-                for chunk in accumulator.finalize(status="stop", incomplete_eof=not saw_terminal_status):
+                for chunk in release_pending_reasoning():
+                    yield chunk
+                for chunk in tail_chunks:
                     yield chunk.encode("utf-8")
+                self.logger.warning(
+                    "上游 SSE 未收到 finish/intervene 即 EOF text_len=%s reasoning_len=%s",
+                    len(accumulator.last_full_text),
+                    len(accumulator.last_full_reasoning),
+                )
             finally:
-                response.close() # type: ignore
+                response.close()  # type: ignore
                 self.delete_conversation(accumulator.conversation_id, assistant_id=assistant_id)
                 lease.release()
 
         return generate()
+
+    def _check_native_tool_spin(self, accumulator: GLMEventAccumulator) -> None:
+        if accumulator.has_native_tool_spin(threshold=_native_tool_spin_threshold()):
+            self.logger.warning(
+                "检测到上游原生内置工具空转（未产出客户端工具/正文），中止并触发重试 model=%s native_calls=%s",
+                accumulator.model,
+                accumulator.unallowed_native_tool_count,
+            )
+            raise UpstreamAPIError(
+                502,
+                "上游模型陷入内置网页工具循环，未调用客户端工具，已自动中止以便重试",
+            )
 
     def _raise_for_event_error(self, event: dict[str, object], stream: bool) -> None:
         status = str(event.get("status", "")).strip().lower()
@@ -433,15 +582,18 @@ class GLMWebClient:
             reasoning_effort=openai_payload.get("reasoning_effort"),
             deep_research=openai_payload.get("deep_research"),
         )
+        is_explicit_networking = bool(openai_payload.get("web_search")) or "search" in requested_model.lower()
         is_networking = resolve_networking(
             model=requested_model,
             web_search=openai_payload.get("web_search"),
-        )
+        ) and not filtered_tools
+        if filtered_tools and not is_explicit_networking:
+            is_networking = False
         meta_data: dict[str, object] = {
             "channel": "",
             "chat_mode": chat_mode,
             "draft_id": "",
-            "if_plus_model": True,
+            "if_plus_model": upstream_model.startswith("glm-5"),
             "input_question_type": "xxxx",
             "is_networking": is_networking,
             "is_test": False,
@@ -449,14 +601,32 @@ class GLMWebClient:
             "quote_log_id": "",
             "cogview": {"rm_label_watermark": False},
         }
-        selected_meta = resolve_web_model_meta(
-            requested_model, openai_payload.get("reasoning_effort")
+        selected_meta = resolve_request_web_meta(
+            requested_model,
+            openai_payload.get("reasoning_effort"),
+            has_client_tools=bool(filtered_tools),
         )
         if selected_meta is not None:
             selected_model, meta_chat_mode, reasoning_effort = selected_meta
             meta_data["selected_model"] = selected_model
             meta_data["chat_mode"] = meta_chat_mode
             meta_data["reasoning_effort"] = reasoning_effort
+            # Web frontend sends selected_model + chat_model and an explicit plugin
+            # list (empty list = no extra MCP plugins attached).
+            meta_data["chat_model"] = selected_model
+            meta_data["mcp_list"] = (
+                []
+                if not is_networking
+                else list(os.environ.get("GLM_MCP_LIST", "").split(",")) if os.environ.get("GLM_MCP_LIST", "").strip() else []
+            )
+            meta_data["mcp_list"] = [item.strip() for item in meta_data["mcp_list"] if isinstance(item, str) and item.strip()]
+        else:
+            meta_data["chat_model"] = upstream_model
+            meta_data["mcp_list"] = []
+            meta_data.pop("if_plus_model", None)
+
+        # Real web page uses X-App-Fr: default and Accept: application/json...
+        app_fr = "default" if (filtered_tools or selected_meta is not None) else "browser_extension"
 
         request_body = json.dumps(
             {
@@ -488,7 +658,7 @@ class GLMWebClient:
                         data=request_body,
                         method="POST",
                         headers={
-                            **self.auth.get_browser_headers(),
+                            **self.auth.get_browser_headers(app_fr=app_fr),
                             "Authorization": f"Bearer {access_token}",
                             "X-Nonce": nonce,
                             "X-Sign": sign,

@@ -18,6 +18,7 @@ from ..utils.tool_protocol import (
     CANONICAL_TOOL_CALL_EXAMPLE,
     SERVER_SIDE_TOOL_NAMES,
     build_tool_call_instructions as _protocol_build_tool_call_instructions,
+    build_tool_call_reminder,
     filter_tools,
     normalize_tool_name,
     safe_json_dumps,
@@ -345,6 +346,88 @@ serialize_tool_result_block = _protocol_serialize_tool_result_block
 tools_to_prompt = _protocol_tools_to_prompt
 
 
+def looks_like_native_tool_failure_report(text: str) -> bool:
+    """Detect the upstream web assistant's report after its internal open_url/web
+    tool calls failed and hit its internal 3/3 tool round cap."""
+    if not text:
+        return False
+    lowered = text.lower()
+    native_tool_ref = any(
+        token in lowered
+        for token in ("open_url", "web_search", "web.search", "调用工具结果为空", "工具调用轮数", "内置工具")
+    )
+    failure_ref = any(
+        token in text
+        for token in ("调用失败", "工具调用轮数已达上限", "3/3", "工具均未返回内容", "未能返回")
+    )
+    return native_tool_ref and failure_ref
+
+
+# Common openers of the web assistant's native-tool failure narration. We hold
+# ONLY prefixes of these openers (not arbitrary short prose like "好的" / "你好！").
+_NATIVE_FAILURE_OPENERS = (
+    "状态：未完成",
+    "状态: 未完成",
+    "状态:未完成",
+    "本轮工具",
+    "本轮执行",
+    "工具调用轮数",
+    "工具调用失败",
+    "任务未完成",
+    "抱歉，本轮",
+    "很抱歉，本轮",
+    "抱歉，我",
+    "很抱歉，我",
+)
+
+
+def could_be_native_failure_prefix(text: str) -> bool:
+    """True while buffered initial text may still turn into a failure report.
+
+    Normal short replies (e.g. "好的" or "Hello") return False immediately so
+    visible tokens stream to the client without artificial buffering.
+    """
+    stripped = text.lstrip()
+    if not stripped:
+        return True
+    if looks_like_native_tool_failure_report(stripped):
+        return True
+    if any(stripped.startswith(opener) for opener in _NATIVE_FAILURE_OPENERS):
+        # Keep buffering the failure-report opening until we have enough context
+        # to confirm or reject it (bounded so real answers never stall).
+        return len(stripped) <= 80
+    if len(stripped) > 32:
+        return False
+    return any(opener.startswith(stripped) for opener in _NATIVE_FAILURE_OPENERS)
+
+
+def _sanitize_loop_history_text(text: str) -> str:
+    """Remove prior assistant narration about failed native `open_url` loops.
+
+    Feeding messages like "I kept calling open_url and hit the 3/3 limit" back into
+    the next turn strongly primes the model to repeat the same loop.
+    """
+    if not text:
+        return ""
+    if looks_like_native_tool_failure_report(text):
+        return ""
+    lowered = text.lower()
+    spin_markers = (
+        "calling `open_url`",
+        "call `open_url`",
+        "used open_url",
+        "using open_url",
+        "use open_url",
+        "open_url (it",
+        "open_url, which is not",
+        "open_url tool",
+    )
+    mentions = sum(lowered.count(marker) for marker in spin_markers)
+    if mentions >= 2 or (mentions >= 1 and ("keep" in lowered or "stop" in lowered or "mistaken" in lowered)):
+        return ""
+    return text
+
+
 def convert_messages(
     messages: list[dict[str, object]],
     tools: list[dict[str, object]] | None,
@@ -419,6 +502,10 @@ def convert_messages(
             continue
 
         text = extract_text_content(content) if content else ""
+        if role == "assistant" and tools and text:
+            text = _sanitize_loop_history_text(text)
+            if not text:
+                continue
         if text:
             processed.append({"role": role, "content": text})
 
@@ -446,6 +533,12 @@ def convert_messages(
         transcript_parts.append(f"{title}: {item['content']}".strip())
 
     prompt = "\n\n".join(part for part in transcript_parts if part).strip()
+    if tools and tool_choice_policy.get("mode") != "none":
+        reminder = build_tool_call_reminder(
+            sorted(available_tool_names),
+            tool_choice_policy=tool_choice_policy,
+        )
+        prompt = f"{prompt}\n\n{reminder}"
     return [{"role": "user", "content": [{"type": "text", "text": prompt + "\n\nAssistant: "}]}]
 
 
@@ -472,17 +565,55 @@ def resolve_networking(model: str, web_search: object) -> bool:
 def resolve_web_model_meta(model: str, reasoning_effort: object) -> tuple[str, str, str] | None:
     """新一代网页模型通过 meta_data.selected_model 选模型：
 
-    - 默认对齐网页端普通对话：chat_mode=main_chat, reasoning_effort=low
-    - `-think` 变体或显式指定非 low/none 的 reasoning_effort：chat_mode=deep_thinking
+    对齐网页前端 q2(generalStreamMode, generalThinkMode) 映射：
+    - fast / low -> chat_mode="main_chat", reasoning_effort="low"
+    - thinking / medium / high -> chat_mode="thinking", reasoning_effort="high"
+    - deep_thinking / max / -think -> chat_mode="deep_thinking", reasoning_effort="max"
     """
     base_model, features = split_model_features(model)
     if base_model.lower() not in WEB_SELECTED_MODELS:
         return None
     effort = str(reasoning_effort or "").strip().lower()
-    wants_thinking = "think" in features or effort not in ("", "none", "low")
-    if wants_thinking:
-        return base_model, "deep_thinking", effort if effort not in ("", "none") else "medium"
+    if effort == "max" or "think" in features:
+        return base_model, "deep_thinking", "max" if effort in ("", "none", "low") else effort
+    if effort in ("medium", "high"):
+        return base_model, "thinking", "high"
     return base_model, "main_chat", "low"
+
+
+def resolve_request_web_meta(
+    model: str,
+    reasoning_effort: object,
+    has_client_tools: bool,
+) -> tuple[str, str, str] | None:
+    """Resolve web meta for chat requests, applying tool-request safety overrides.
+
+    Upstream web `thinking` / high-effort mode frequently triggers built-in
+    `open_url` loops and the internal 3/3 round cap on tool-enabled coding turns.
+    Align with the official web frontend default (`main_chat` + `low`) for client
+    tool calls unless the caller explicitly opted into deep thinking (`-think`
+    model variant, `reasoning_effort="max"`, or env overrides).
+    """
+    import os
+
+    effort_text = str(reasoning_effort or "").strip().lower()
+    _, features = split_model_features(model)
+    effective_effort = reasoning_effort
+    if has_client_tools:
+        explicit_deep = "think" in features or effort_text == "max"
+        if not explicit_deep and os.environ.get("GLM_TOOLS_ALLOW_HIGH_EFFORT", "").strip().lower() not in ("1", "true", "yes"):
+            effective_effort = "low"
+    meta = resolve_web_model_meta(model, effective_effort)
+    if meta is None:
+        return None
+    selected_model, chat_mode, effort = meta
+    chat_override = os.environ.get("GLM_TOOLS_CHAT_MODE", "").strip() if has_client_tools else ""
+    effort_override = os.environ.get("GLM_TOOLS_REASONING_EFFORT", "").strip() if has_client_tools else ""
+    if chat_override:
+        chat_mode = chat_override
+    if effort_override:
+        effort = effort_override
+    return selected_model, chat_mode, effort
 
 
 @dataclass
@@ -513,9 +644,31 @@ class GLMEventAccumulator:
     _server_side_tool_calls: list[dict[str, object]] = field(default_factory=list)
     _server_side_tool_call_ids: set[str] = field(default_factory=set)
     _server_side_tool_calls_emitted: int = 0
+    _unallowed_native_tool_keys: set[str] = field(default_factory=set)
+    _pending_prose_prefix: str = ""
 
     def __post_init__(self) -> None:
         self.tool_parser.allowed_tool_names = self.allowed_tool_names
+
+    @property
+    def unallowed_native_tool_count(self) -> int:
+        return len(self._unallowed_native_tool_keys)
+
+    def has_native_tool_spin(self, threshold: int = 2) -> bool:
+        """True when the upstream web assistant is executing its own built-in tools
+        (e.g. browser URL opening) instead of emitting client tool calls."""
+        if not self.allowed_tool_names:
+            return False
+        if self.emitted_visible_content or self._server_side_tool_calls or self.tool_parser.tool_calls:
+            return False
+        return len(self._unallowed_native_tool_keys) >= threshold
+
+    def has_client_output(self) -> bool:
+        return bool(
+            self.emitted_visible_content
+            or self._server_side_tool_calls
+            or self.tool_parser.tool_calls
+        )
 
     def consume_event(self, payload: dict[str, object]) -> tuple[list[str], str | None]:
         debug_dump(self.logger or logging.getLogger("glm2api.null"), self.debug_enabled, "GLM SSE 解析事件", payload)
@@ -536,37 +689,40 @@ class GLMEventAccumulator:
                 self._render_cache_dirty = True
             # Extract server-side native tool_calls from content items
             if isinstance(part, dict) and isinstance(part.get("content"), list):
-                for content in part["content"]:
+                for content_idx, content in enumerate(part["content"]):
                     if isinstance(content, dict) and content.get("type") == "tool_calls":
                         tool_calls_data = content.get("tool_calls")
                         if isinstance(tool_calls_data, dict):
                             tool_name = str(tool_calls_data.get("name", "")).strip()
                             tool_id = str(tool_calls_data.get("id", "")).strip()
                             arguments = tool_calls_data.get("arguments", "{}")
-                            if tool_name == "finish" and (not tool_id or tool_name in BLOCKED_NATIVE_TOOL_NAMES or tool_name not in (self.allowed_tool_names or set())):
-                                continue
-                            if self.allowed_tool_names is not None and tool_name not in self.allowed_tool_names:
-                                continue
-                            if tool_name and tool_id and tool_id not in self._server_side_tool_call_ids:
-                                self._server_side_tool_call_ids.add(tool_id)
-                                self._server_side_tool_calls.append(
-                                    {
-                                        "id": tool_id,
-                                        "type": "function",
-                                        "index": len(self._server_side_tool_calls),
-                                        "function": {
-                                            "name": tool_name,
-                                            "arguments": str(arguments) if isinstance(arguments, str) else safe_json_dumps(arguments),
-                                        },
-                                    }
-                                )
-                                if self.logger:
-                                    self.logger.info(
-                                        "流式收集服务端工具调用 #%s tool=%s id=%s",
-                                        len(self._server_side_tool_calls),
-                                        tool_name,
-                                        tool_id,
+                            if tool_name in (self.allowed_tool_names or set()) and tool_name not in BLOCKED_NATIVE_TOOL_NAMES:
+                                if tool_name and tool_id and tool_id not in self._server_side_tool_call_ids:
+                                    self._server_side_tool_call_ids.add(tool_id)
+                                    self._server_side_tool_calls.append(
+                                        {
+                                            "id": tool_id,
+                                            "type": "function",
+                                            "index": len(self._server_side_tool_calls),
+                                            "function": {
+                                                "name": tool_name,
+                                                "arguments": str(arguments) if isinstance(arguments, str) else safe_json_dumps(arguments),
+                                            },
+                                        }
                                     )
+                                    if self.logger:
+                                        self.logger.info(
+                                            "流式收集服务端工具调用 #%s tool=%s id=%s",
+                                            len(self._server_side_tool_calls),
+                                            tool_name,
+                                            tool_id,
+                                        )
+                                continue
+                            # Upstream built-in tool (open_url, web_search, sandbox code, finish, etc.):
+                            # not forwarded to the client, but tracked so we can abort native tool loops.
+                            if tool_name and tool_name != "finish":
+                                key = tool_id or f"{logic_id if isinstance(part, dict) else ''}:{content_idx}:{tool_name}"
+                                self._unallowed_native_tool_keys.add(key)
 
         text_delta, reasoning_delta = self._compute_deltas()
         self.last_full_text = self._cached_full_text
@@ -589,7 +745,23 @@ class GLMEventAccumulator:
             )
 
         visible_text_delta = self.tool_parser.consume(text_delta)
-        if visible_text_delta:
+        if visible_text_delta and not self.has_client_output():
+            # Buffer initial prose that may turn out to be a native-tool failure report
+            # followed by a fallback tool call. Release normal prose immediately.
+            pending = self._pending_prose_prefix + visible_text_delta
+            if looks_like_native_tool_failure_report(pending):
+                self._pending_prose_prefix = pending
+                visible_text_delta = ""
+            elif could_be_native_failure_prefix(pending):
+                self._pending_prose_prefix = pending
+                visible_text_delta = ""
+            else:
+                visible_text_delta = pending
+                self._pending_prose_prefix = ""
+            if self._pending_prose_prefix and self.has_client_output():
+                # Tool calls arrived; drop buffered native-tool failure narration.
+                self._pending_prose_prefix = ""
+        if visible_text_delta and not looks_like_native_tool_failure_report(visible_text_delta):
             self.emitted_visible_content = True
             delta_payload: dict[str, object] = {"content": visible_text_delta}
             if not self.emitted_role:
@@ -686,7 +858,12 @@ class GLMEventAccumulator:
             )
 
         chunks: list[str] = []
-        final_text = tail_text
+        pending_prefix = self._pending_prose_prefix
+        self._pending_prose_prefix = ""
+        if all_tool_calls and looks_like_native_tool_failure_report(pending_prefix + tail_text):
+            tail_text = ""
+            pending_prefix = ""
+        final_text = pending_prefix + tail_text
         if not final_text and not all_tool_calls and self.allowed_tool_names is not None:
             _, attempted_tool_calls = parse_tool_calls_from_text(
                 self._cached_full_text.strip(),
@@ -708,6 +885,11 @@ class GLMEventAccumulator:
                     + ", ".join(f"`{name}`" for name in unavailable_names)
                     + f"，已阻止。本轮只允许这些工具：{allowed_names}。"
                 )
+        if all_tool_calls and final_text and looks_like_native_tool_failure_report(final_text):
+            final_text = ""
+        if not all_tool_calls and self.allowed_tool_names and looks_like_native_tool_failure_report(final_text):
+            self.logger and self.logger.warning("上游仅返回内置工具失败说明且无有效工具调用，按空产出触发重试")
+            final_text = ""
         if final_text:
             self.emitted_visible_content = True
             delta_payload: dict[str, object] = {"content": final_text}
@@ -848,6 +1030,12 @@ class GLMEventAccumulator:
         xml_tool_calls = sanitize_tool_calls(xml_tool_calls, fallback_url=self.fallback_tool_url)
         if not xml_tool_calls:
             xml_tool_calls = self._extract_reasoning_tool_calls(full_reasoning)
+        if xml_tool_calls and clean_content and looks_like_native_tool_failure_report(clean_content):
+            self.logger and self.logger.info("抑制上游内置工具失败说明正文，仅返回解析出的客户端工具调用")
+            clean_content = ""
+        if not xml_tool_calls and not self._server_side_tool_calls and self.allowed_tool_names and looks_like_native_tool_failure_report(clean_content):
+            self.logger and self.logger.warning("非流式仅返回内置工具失败说明且无工具调用，按空产出处理")
+            clean_content = ""
 
         # Merge server-side and XML tool calls, re-indexing
         all_tool_calls: list[dict[str, object]] = list(self._server_side_tool_calls)

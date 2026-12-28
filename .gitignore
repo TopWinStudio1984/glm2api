@@ -9,4 +9,5 @@ __pycache__/
 *.bak*
 .bak-*/
 _ref/
+.codexproxy/
 .DS_Store
