@@ -31,14 +31,25 @@ from ..utils.tool_protocol import (
 ASSISTANT_ID_PATTERN = re.compile(r"^[a-z0-9]{24,}$")
 URL_PATTERN = re.compile(r"https?://[^\s<>()\"']+")
 CODEX_IMAGE_TAG_PATTERN = re.compile(r"</?image\b[^>]*>", re.IGNORECASE)
+CODEX_IMAGE_PATH_PATTERN = re.compile(r"\bpath\s*=\s*[\"']([^\"'\r\n]+)[\"']", re.IGNORECASE)
 POWERSHELL_CMDLET_PATTERN = re.compile(r"^[A-Z][A-Za-z]+-[A-Z][A-Za-z]+$")
 POWERSHELL_ALIASES = {"cat", "cd", "copy", "del", "dir", "echo", "erase", "ls", "md", "move", "pwd", "rd", "ren", "rm", "sc", "type"}
+
+def _replace_codex_image_open_tag(match: re.Match[str]) -> str:
+    path_match = CODEX_IMAGE_PATH_PATTERN.search(match.group(0))
+    if not path_match:
+        return ""
+    local_path = path_match.group(1).strip()
+    return f"[本地原图路径（仅供 exec_command 调用 codeproxy visual inspect 读取，禁止 open_url）: {local_path}] " if local_path else ""
 
 
 
 def extract_text_content(content: object) -> str:
     if isinstance(content, str):
-        return CODEX_IMAGE_TAG_PATTERN.sub("", content)
+        return CODEX_IMAGE_TAG_PATTERN.sub(
+            lambda m: _replace_codex_image_open_tag(m) if not m.group(0).lstrip().startswith("</") else "",
+            content,
+        )
     if isinstance(content, dict):
         return json.dumps(content, ensure_ascii=False, separators=(",", ":"))
     if not isinstance(content, list):
@@ -50,7 +61,12 @@ def extract_text_content(content: object) -> str:
             continue
         item_type = item.get("type")
         if item_type == "text":
-            text_parts.append(CODEX_IMAGE_TAG_PATTERN.sub("", str(item.get("text", ""))))
+            text_parts.append(
+                CODEX_IMAGE_TAG_PATTERN.sub(
+                    lambda m: _replace_codex_image_open_tag(m) if not m.group(0).lstrip().startswith("</") else "",
+                    str(item.get("text", "")),
+                )
+            )
         elif item_type == "image_url":
             # Never inline data:image/...;base64,... into prompt text (bloats tokens & logs).
             text_parts.append("[图片]")
@@ -361,7 +377,19 @@ def looks_like_native_tool_failure_report(text: str) -> bool:
     lowered = text.lower()
     native_tool_ref = any(
         token in lowered
-        for token in ("open_url", "web_search", "web.search", "调用工具结果为空", "工具调用轮数", "内置工具")
+        for token in (
+            "open_url",
+            "web_search",
+            "web.search",
+            "edit_image",
+            "generate_image",
+            "cogview",
+            "图片编辑",
+            "图像编辑",
+            "调用工具结果为空",
+            "工具调用轮数",
+            "内置工具",
+        )
     )
     failure_ref = any(
         token in text
@@ -428,6 +456,9 @@ def _sanitize_loop_history_text(text: str) -> str:
         "open_url (it",
         "open_url, which is not",
         "open_url tool",
+        "edit_image",
+        "calling open_url",
+        "invoked open_url",
     )
     mentions = sum(lowered.count(marker) for marker in spin_markers)
     if mentions >= 2 or (mentions >= 1 and ("keep" in lowered or "stop" in lowered or "mistaken" in lowered)):
@@ -451,6 +482,7 @@ def convert_messages(
     available_tool_names.discard("")
     server_side_tool_names = server_side_tool_names or SERVER_SIDE_TOOL_NAMES
     tool_choice_policy = parse_tool_choice_policy(tool_choice, available_tool_names)
+    has_images = _messages_contain_images(messages)
     processed: list[dict[str, str]] = []
     latest_user_url: str | None = extract_recent_user_url(messages)
     valid_tool_call_ids: set[str] = set()
@@ -541,12 +573,35 @@ def convert_messages(
 
     prompt = "\n\n".join(part for part in transcript_parts if part).strip()
     if tools and tool_choice_policy.get("mode") != "none":
+        if has_images:
+            prompt = (
+                f"{prompt}\n\n"
+                "# IMAGE INPUT SAFETY RULE\n"
+                "The attached image(s) are READ-ONLY reference screenshots for analysis. "
+                "NEVER call `edit_image`, `generate_image`, `cogview`, or any image generation/editing tool. "
+                "User words like 隐藏/显示/选中/默认/open/hide/select describe changes to make in the SOFTWARE PROJECT CODE, "
+                "NOT edits to the screenshot pixels. To inspect the screenshot itself, run a shell command such as "
+                "`codeproxy visual inspect <local_image_path>` through a declared client tool (e.g. `exec_command`) via DSML."
+            )
         reminder = build_tool_call_reminder(
             sorted(available_tool_names),
             tool_choice_policy=tool_choice_policy,
         )
         prompt = f"{prompt}\n\n{reminder}"
     return [{"role": "user", "content": [{"type": "text", "text": prompt + "\n\nAssistant: "}]}]
+
+
+def _messages_contain_images(messages: list[dict[str, object]]) -> bool:
+    for message in messages:
+        if str(message.get("role", "")).strip() != "user":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("image_url", "input_image", "image"):
+                return True
+    return False
 
 
 def resolve_upstream_model(requested_model: str, config: AppConfig) -> tuple[str, str]:

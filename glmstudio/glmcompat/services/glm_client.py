@@ -210,11 +210,12 @@ class GLMWebClient:
         messages = [dict(m) for m in list(payload.get("messages", [])) if isinstance(m, dict)]  # type: ignore[union-attr]
         if is_spin:
             hint = (
-                "[Proxy correction] Your previous attempt was aborted because it invoked internal built-in web/browser/image "
-                "tools (such as open_url or image edit) instead of the declared client tools. Those internal tools are DISABLED here. "
-                "Do NOT mention or attempt open_url / browser / web_search / image-edit tools. "
-                "Immediately output ONE DSML tool call for a declared client tool (e.g. exec_command) in plain assistant text: "
-                '<|DSML|tool_calls>\n  <|DSML|invoke name="exec_command">\n    <|DSML|parameter name="cmd"><![CDATA[ls -la]]></|DSML|parameter>\n  </|DSML|invoke>\n</|DSML|tool_calls>\n'
+                "[Proxy correction] Your previous attempt was aborted because it invoked internal built-in tools "
+                f"({reason}) instead of the declared client tools. Those internal tools (open_url, browser, web_search, "
+                "edit_image, generate_image) are DISABLED and cannot perform this task. "
+                "Any attached image is a read-only screenshot to inspect via shell/code tools, NOT an image to edit. "
+                "Immediately output ONE DSML tool call for a declared client tool in plain assistant text, for example "
+                '<|DSML|tool_calls>\n  <|DSML|invoke name="exec_command">\n    <|DSML|parameter name="cmd"><![CDATA[codeproxy visual inspect /path/to/image.png]]></|DSML|parameter>\n  </|DSML|invoke>\n</|DSML|tool_calls>\n'
                 "Use the real command you need instead of the example."
             )
         else:

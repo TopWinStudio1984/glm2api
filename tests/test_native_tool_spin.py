@@ -274,6 +274,39 @@ class WebSearchDeclarationAndImageTagTests(unittest.TestCase):
         self.assertNotIn("<image", text)
         self.assertNotIn("path=", text)
         self.assertIn("这张图里是什么？", text)
+        self.assertIn("/tmp/shot.png", text)
+        self.assertIn("exec_command", text)
+
+    def test_image_with_tools_adds_anti_edit_image_guard(self):
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "日志数据查看中，设备中隐藏全部，默认选中第一个设备。"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                ],
+            }
+        ]
+        prompt = convert_messages(msgs, TOOLS)[0]["content"][0]["text"]  # type: ignore[index]
+        self.assertIn("IMAGE INPUT SAFETY RULE", prompt)
+        self.assertIn("edit_image", prompt)
+        self.assertIn("codeproxy visual inspect", prompt)
+
+        text_only = convert_messages([{"role": "user", "content": "查看目录"}], TOOLS)[0]["content"][0]["text"]  # type: ignore[index]
+        self.assertNotIn("IMAGE INPUT SAFETY RULE", text_only)
+
+    def test_edit_image_blocked_from_declared_tools(self):
+        from glmstudio.glmcompat.utils.tool_protocol import BLOCKED_NATIVE_TOOL_NAMES, filter_tools
+
+        self.assertIn("edit_image", BLOCKED_NATIVE_TOOL_NAMES)
+        tools = TOOLS + [{"type": "function", "function": {"name": "edit_image", "parameters": {}}}]
+        filtered = filter_tools(tools, BLOCKED_NATIVE_TOOL_NAMES)
+        self.assertEqual([t["function"]["name"] for t in filtered or []], ["exec_command"])  # type: ignore[index]
+
+    def test_edit_image_failure_report_suppressed(self):
+        from glmstudio.glmcompat.services.translator import looks_like_native_tool_failure_report
+
+        self.assertTrue(looks_like_native_tool_failure_report("edit_image 工具调用失败，未能返回结果"))
 
     def test_call_with_failover_does_not_fan_out_spin_across_accounts(self):
         import sys
